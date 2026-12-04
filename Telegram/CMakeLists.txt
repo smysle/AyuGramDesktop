@@ -25,7 +25,7 @@ add_subdirectory(codegen)
 add_subdirectory(lib_icu)
 # Bundled ICU still calls its deprecated APIs internally.
 target_compile_options(icu_regex_minimal PRIVATE
-    $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Wno-error=deprecated-declarations>
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wno-error=deprecated-declarations>
 )
 # AyuGram filters
 
