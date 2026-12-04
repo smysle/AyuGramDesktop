@@ -206,9 +206,9 @@ jobs:
       - name: Package artifact.
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
-          cd out/Debug
-          mkdir artifact
-          tar -czf artifact/AyuGram-linux.tar.gz AyuGram Updater
+          cd out
+          mkdir -p Debug/artifact
+          tar -czf Debug/artifact/AyuGram-linux.tar.gz Debug/AyuGram Debug/Updater libexec/TelegramDesktop/TelegramWidgetHelper
       - uses: actions/upload-artifact@v7
         if: env.UPLOAD_ARTIFACT == 'true'
         name: Upload artifact.

@@ -237,10 +237,11 @@ jobs:
             echo "ARTIFACT_NAME=Telegram" >> $GITHUB_ENV
           fi
 
-          cmake -Bbuild . -DTDESKTOP_API_TEST=ON $DEFINE
+          cmake -Bbuild . -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DTDESKTOP_API_TEST=ON $DEFINE
           cmake --build build
           macdeployqt build/AyuGram.app -codesign=-
           codesign --verify --deep --strict build/AyuGram.app
+          python3 Telegram/build/sign_mac.py build/AyuGram.app --check
 
       - name: Package artifact.
         if: env.UPLOAD_ARTIFACT == 'true'
