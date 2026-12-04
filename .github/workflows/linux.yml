@@ -203,16 +203,17 @@ jobs:
             exit 1
           fi
 
-      - name: Move artifact.
+      - name: Package artifact.
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
           cd out/Debug
           mkdir artifact
-          mv {AyuGram,Updater} artifact/
+          tar -czf artifact/AyuGram-linux.tar.gz AyuGram Updater
       - uses: actions/upload-artifact@v7
         if: env.UPLOAD_ARTIFACT == 'true'
         name: Upload artifact.
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: out/Debug/artifact/
+          path: out/Debug/artifact/AyuGram-linux.tar.gz
+          compression-level: 0
           retention-days: 1
