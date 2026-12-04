@@ -124,6 +124,7 @@ jobs:
           $DEFINE
 
           cmake --build ../out --config Debug --parallel
+          python3 build/sign_mac.py ../out/Debug/AyuGram.app --identity -
 
       - name: Move artifact.
         if: env.UPLOAD_ARTIFACT == 'true'
