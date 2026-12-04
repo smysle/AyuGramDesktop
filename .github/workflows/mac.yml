@@ -9,39 +9,41 @@ on:
       - 'private-ci/**'
       - 'private-ci-*'
       - 'win7-gate-*'
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-      - 'changelog.txt'
-      - 'LEGAL'
-      - 'LICENSE'
-      - '.github/**'
-      - '!.github/workflows/mac.yml'
-      - 'lib/xdg/**'
-      - 'snap/**'
-      - 'Telegram/build/docker/**'
-      - 'Telegram/Resources/uwp/**'
-      - 'Telegram/Resources/winrc/**'
-      - 'Telegram/SourceFiles/platform/win/**'
-      - 'Telegram/SourceFiles/platform/linux/**'
-      - 'Telegram/configure.bat'
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**.md'
+      - '!changelog.txt'
+      - '!LEGAL'
+      - '!LICENSE'
+      - '!.github/**'
+      - '.github/workflows/mac.yml'
+      - '!lib/xdg/**'
+      - '!snap/**'
+      - '!Telegram/build/docker/**'
+      - '!Telegram/Resources/uwp/**'
+      - '!Telegram/Resources/winrc/**'
+      - '!Telegram/SourceFiles/platform/win/**'
+      - '!Telegram/SourceFiles/platform/linux/**'
+      - '!Telegram/configure.bat'
   pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-      - 'changelog.txt'
-      - 'LEGAL'
-      - 'LICENSE'
-      - '.github/**'
-      - '!.github/workflows/mac.yml'
-      - 'lib/xdg/**'
-      - 'snap/**'
-      - 'Telegram/build/docker/**'
-      - 'Telegram/Resources/uwp/**'
-      - 'Telegram/Resources/winrc/**'
-      - 'Telegram/SourceFiles/platform/win/**'
-      - 'Telegram/SourceFiles/platform/linux/**'
-      - 'Telegram/configure.bat'
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**.md'
+      - '!changelog.txt'
+      - '!LEGAL'
+      - '!LICENSE'
+      - '!.github/**'
+      - '.github/workflows/mac.yml'
+      - '!lib/xdg/**'
+      - '!snap/**'
+      - '!Telegram/build/docker/**'
+      - '!Telegram/Resources/uwp/**'
+      - '!Telegram/Resources/winrc/**'
+      - '!Telegram/SourceFiles/platform/win/**'
+      - '!Telegram/SourceFiles/platform/linux/**'
+      - '!Telegram/configure.bat'
 
 jobs:
 
@@ -98,7 +100,7 @@ jobs:
           ./$REPO_NAME/Telegram/build/prepare/mac.sh skip-release silent
 
       - name: Free up some disk space.
-        run: find Libraries '(' '(' ! '(' -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -perm +111 ')' -type f ')' -o -empty ')' -delete
+        run: find Libraries '(' '(' ! '(' -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/src/wallet_engine/*' -o -perm +111 ')' -type f ')' -o -empty ')' -delete
 
       - name: Telegram Desktop build.
         if: env.ONLY_CACHE == 'false'
@@ -124,18 +126,19 @@ jobs:
           $DEFINE
 
           cmake --build ../out --config Debug --parallel
+          python3 build/sign_mac.py ../out/Debug/AyuGram.app --identity -
 
-      - name: Move artifact.
+      - name: Package artifact.
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
           cd $REPO_NAME/out/Debug
           mkdir artifact
-          mv Telegram.app artifact/
-          mv Updater artifact/
+          tar -czf artifact/AyuGram-macos.tar.gz AyuGram.app Updater
       - uses: actions/upload-artifact@v7
         if: env.UPLOAD_ARTIFACT == 'true'
         name: Upload artifact.
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ env.REPO_NAME }}/out/Debug/artifact/
+          path: ${{ env.REPO_NAME }}/out/Debug/artifact/AyuGram-macos.tar.gz
+          compression-level: 0
           retention-days: 1

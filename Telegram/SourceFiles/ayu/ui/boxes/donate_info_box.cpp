@@ -112,10 +112,7 @@ object_ptr<Ui::RpWidget> InfoRow(
 			st::boxDividerLabel),
 		st::settingsPremiumRowAboutPadding);
 
-	label->setMarkedText(
-		text,
-		std::move(context)
-	);
+	label->setMarkedText(text, context);
 
 	object_ptr<Info::Profile::FloatingIcon>(
 		raw,

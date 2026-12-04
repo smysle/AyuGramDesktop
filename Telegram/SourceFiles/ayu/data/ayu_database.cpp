@@ -7,6 +7,8 @@
 #include "ayu/data/ayu_database.h"
 
 #include "ayu/data/entities.h"
+// AyuGram stores UTF-8 strings and does not use the deprecated wide adapter.
+#define SQLITE_ORM_OMITS_CODECVT
 #include "ayu/libs/sqlite/sqlite_orm.h"
 #include "base/unixtime.h"
 
