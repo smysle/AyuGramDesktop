@@ -4288,23 +4288,13 @@ TextWithEntities HistoryItem::translatedTextWithLocalEntities() const {
 	const auto &translated = translatedText();
 	const auto &original = originalText();
 	auto display = TextWithEntities();
-	if (&translated != &original
+	if ((&translated != &original)
 		&& !original.empty()
 		&& !translated.empty()
+		&& (translated.text != original.text)
 		&& AyuSettings::getInstance().keepOriginalAfterTranslation()) {
 		display = original;
-		const auto separator = u"\n\n────────\n\n"_q;
-		const auto shift = int(display.text.size() + separator.size());
-		display.text += separator + translated.text;
-		display.entities.reserve(
-			display.entities.size() + translated.entities.size());
-		for (const auto &entity : translated.entities) {
-			display.entities.push_back(EntityInText(
-				entity.type(),
-				entity.offset() + shift,
-				entity.length(),
-				entity.data()));
-		}
+		display.append(u"\n\n────────\n\n"_q).append(translated);
 	}
 	auto result = withLocalEntities(display.empty() ? translated : display);
 

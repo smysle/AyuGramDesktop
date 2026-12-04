@@ -21,7 +21,6 @@
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QString>
-#include <QtNetwork/QNetworkReply>
 #include <algorithm>
 
 // todo: expose available languages from current translator and use in `ChooseTranslateToBox`
@@ -30,7 +29,34 @@ namespace Ayu::Translator {
 namespace {
 
 constexpr auto kMaxLlmContextMessages = size_t(5);
-constexpr auto kMaxLlmContextMessageLength = 1000;
+constexpr auto kMaxLlmContextMessageLength = qsizetype(1000);
+constexpr auto kMaxLlmContextScanMessages = 200;
+
+[[nodiscard]] QString TruncateUtf16(const QString &text, qsizetype maxLen) {
+	if (text.size() <= maxLen) {
+		return text;
+	}
+	auto len = maxLen;
+	if ((len > 0) && text[len - 1].isHighSurrogate()) {
+		--len;
+	}
+	return text.left(len);
+}
+
+[[nodiscard]] PeerData *ResolvePeerFromInputMTP(
+		not_null<Data::Session*> owner,
+		const MTPInputPeer &input) {
+	if (const auto peer = Data::PeerFromInputMTP(owner, input)) {
+		return peer;
+	}
+	return input.match([&](const MTPDinputPeerUserFromMessage &data) {
+		return owner->peerLoaded(peerFromUser(data.vuser_id()));
+	}, [&](const MTPDinputPeerChannelFromMessage &data) {
+		return owner->peerLoaded(peerFromChannel(data.vchannel_id()));
+	}, [](const auto &) {
+		return static_cast<PeerData*>(nullptr);
+	});
+}
 
 BaseTranslator *translatorForProvider(TranslationProvider provider) {
 	switch (provider) {
@@ -54,22 +80,23 @@ BaseTranslator *translatorForProvider(TranslationProvider provider) {
 	auto collected = std::vector<QString>();
 	collected.reserve(kMaxLlmContextMessages);
 	const auto targetTopicRoot = targetItem->topicRootId();
+	auto scanned = 0;
 
-	const auto tryCollect = [&](not_null<HistoryItem*> candidate) -> bool {
+	const auto tryCollect = [&](not_null<HistoryItem*> candidate) {
+		++scanned;
 		if (candidate->isService()
 			|| candidate->isEmpty()
 			|| (candidate->topicRootId() != targetTopicRoot)) {
-			return false;
+			return (scanned >= kMaxLlmContextScanMessages);
 		}
 		auto text = candidate->originalText().text.trimmed();
 		if (text.isEmpty()) {
-			return false;
+			return (scanned >= kMaxLlmContextScanMessages);
 		}
-		if (text.size() > kMaxLlmContextMessageLength) {
-			text = text.left(kMaxLlmContextMessageLength);
-		}
+		text = TruncateUtf16(text, kMaxLlmContextMessageLength);
 		collected.push_back(std::move(text));
-		return (collected.size() >= kMaxLlmContextMessages);
+		return (collected.size() >= kMaxLlmContextMessages)
+			|| (scanned >= kMaxLlmContextScanMessages);
 	};
 
 	if (const auto view = targetItem->mainView()) {
@@ -85,8 +112,13 @@ BaseTranslator *translatorForProvider(TranslationProvider provider) {
 		for (auto blockIt = history->blocks.rbegin()
 			; blockIt != history->blocks.rend()
 				&& (collected.size() < kMaxLlmContextMessages)
+				&& (scanned < kMaxLlmContextScanMessages)
 			; ++blockIt) {
 			const auto &messages = (*blockIt)->messages;
+			if (!messages.empty()
+				&& (messages.front()->data()->id >= targetItem->id)) {
+				continue;
+			}
 			for (auto msgIt = messages.rbegin()
 				; msgIt != messages.rend()
 				; ++msgIt) {
@@ -179,21 +211,20 @@ mtpRequestId TranslateManager::performTranslation(Builder &req) {
 	const auto toLang = qs(req._toLang);
 	const auto fromLang = u"auto"_q;
 
+	const auto peerData = (req.session() && !req.ids().v.isEmpty())
+		? ResolvePeerFromInputMTP(&req.session()->data(), req.peer())
+		: nullptr;
 	auto contextMessages = std::vector<QString>();
 	const auto &settings = AyuSettings::getInstance();
 	if ((req._provider == TranslationProvider::Llm)
 		&& settings.llmUseContext()
-		&& req.session()
+		&& peerData
 		&& (req.ids().v.size() == 1)) {
-		if (const auto peerData = Data::PeerFromInputMTP(
-				&req.session()->data(),
-				req.peer())) {
-			const auto msgId = MsgId(req.ids().v[0].v);
-			if (const auto message = req.session()->data().message(
-					peerData->id,
-					msgId)) {
-				contextMessages = CollectContextMessages(message);
-			}
+		const auto msgId = MsgId(req.ids().v[0].v);
+		if (const auto message = req.session()->data().message(
+				peerData->id,
+				msgId)) {
+			contextMessages = CollectContextMessages(message);
 		}
 	}
 	const auto skipCache = !contextMessages.empty();
@@ -225,31 +256,36 @@ mtpRequestId TranslateManager::performTranslation(Builder &req) {
 				});
 			}
 		}
-	} else if (!req.ids().v.isEmpty() && req.session()) {
-		if (const auto peerData = Data::PeerFromInputMTP(&req.session()->data(), req.peer())) {
-			for (int i = 0; i < req.ids().v.size(); ++i) {
-				const auto msgId = req.ids().v[i].v;
-				if (const auto message = req.session()->data().message(peerData->id, msgId)) {
-					const auto key = skipCache
-						? QString()
-						: generateMessageCacheKey(peerData->id, msgId, fromLang, toLang);
-					cacheKeys.push_back(key);
+	} else if (peerData) {
+		for (int i = 0; i < req.ids().v.size(); ++i) {
+			const auto msgId = req.ids().v[i].v;
+			const auto message = req.session()->data().message(
+				peerData->id,
+				msgId);
+			if (message) {
+				const auto key = skipCache
+					? QString()
+					: generateMessageCacheKey(
+						peerData->id,
+						msgId,
+						fromLang,
+						toLang);
+				cacheKeys.push_back(key);
 
-					const auto cached = (!skipCache && !key.isEmpty())
-						? getFromCache(key)
-						: std::nullopt;
-					if (cached) {
-						resultTexts.push_back(cached->translatedText);
-					} else {
-						resultTexts.push_back({});
-						uncachedIndices.push_back(i);
-						uncachedTexts.push_back(message->originalText());
-					}
+				const auto cached = (!skipCache && !key.isEmpty())
+					? getFromCache(key)
+					: std::nullopt;
+				if (cached) {
+					resultTexts.push_back(cached->translatedText);
 				} else {
-					// todo: ??
-					cacheKeys.push_back(QString());
 					resultTexts.push_back({});
+					uncachedIndices.push_back(i);
+					uncachedTexts.push_back(message->originalText());
 				}
+			} else {
+				// todo: ??
+				cacheKeys.push_back(QString());
+				resultTexts.push_back({});
 			}
 		}
 	}
@@ -331,7 +367,7 @@ mtpRequestId TranslateManager::performTranslation(Builder &req) {
 			.toLang = req.toLang(),
 		},
 		.parsedData = {
-			.texts = uncachedTexts,
+			.texts = std::move(uncachedTexts),
 			.contextMessages = std::move(contextMessages),
 			.fromLang = fromLang,
 			.toLang = toLang,
@@ -437,4 +473,4 @@ void TranslateManager::removeLeastRecentlyUsed() {
 	_cacheList.pop_back();
 }
 
-}
+} // namespace Ayu::Translator

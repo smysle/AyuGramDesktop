@@ -545,10 +545,14 @@ void HiddenUrlClickHandler::Open(QString url, QVariant context) {
 		}
 		if (!isEmail) {
 			url = QString::fromUtf8(parsedUrl.toEncoded());
-			if (AyuSettings::getInstance().stripUrlTrackingParams()
+			if (!my.keepWebAuthTokens
+				&& AyuSettings::getInstance().stripUrlTrackingParams()
 				&& !AyuUrlHandlers::IsUnsafeExternalUrl(url)) {
-				url = Ayu::UrlHygiene::stripTrackingParams(url);
-				parsedUrl = QUrl(url);
+				const auto cleaned = Ayu::UrlHygiene::stripTrackingParams(url);
+				if (cleaned != url) {
+					url = cleaned;
+					parsedUrl = QUrl(url);
+				}
 			}
 		}
 		auto openContext = context;

@@ -14,7 +14,6 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonValue>
-#include <QtCore/QStringView>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtNetwork/QNetworkReply>
@@ -25,16 +24,23 @@ namespace Ayu::Translator {
 namespace {
 
 constexpr auto kDeepLTimeoutMs = 15000;
+constexpr auto kMaxDeepLResponseBytes = qint64(4 * 1024 * 1024);
 
 struct LangMapping {
-	QStringView input;
-	QStringView output;
+	const char *input = nullptr;
+	const char *output = nullptr;
 };
 
 [[nodiscard]] QString NormalizeLangCode(const QString &lang) {
 	auto normalized = lang.trimmed().toLower();
 	normalized.replace(QChar('_'), QChar('-'));
 	return normalized;
+}
+
+[[nodiscard]] QString SanitizeHeaderToken(QString value) {
+	value.remove(QChar('\r'));
+	value.remove(QChar('\n'));
+	return value.trimmed();
 }
 
 [[nodiscard]] QString MapDeepLTargetLang(const QString &lang) {
@@ -44,32 +50,32 @@ struct LangMapping {
 	}
 
 	constexpr auto kTargetMappings = std::array{
-		LangMapping{ u"zh-hans", u"ZH-HANS" },
-		LangMapping{ u"zh-cn", u"ZH-HANS" },
-		LangMapping{ u"zh-sg", u"ZH-HANS" },
-		LangMapping{ u"zh", u"ZH-HANS" },
-		LangMapping{ u"zh-hant", u"ZH-HANT" },
-		LangMapping{ u"zh-tw", u"ZH-HANT" },
-		LangMapping{ u"zh-hk", u"ZH-HANT" },
-		LangMapping{ u"zh-mo", u"ZH-HANT" },
-		LangMapping{ u"en", u"EN" },
-		LangMapping{ u"en-us", u"EN-US" },
-		LangMapping{ u"en-gb", u"EN-GB" },
-		LangMapping{ u"en-uk", u"EN-GB" },
-		LangMapping{ u"pt", u"PT" },
-		LangMapping{ u"pt-br", u"PT-BR" },
-		LangMapping{ u"pt-pt", u"PT-PT" },
-		LangMapping{ u"es-419", u"ES-419" },
-		LangMapping{ u"no", u"NB" },
-		LangMapping{ u"nb", u"NB" },
-		LangMapping{ u"iw", u"HE" },
-		LangMapping{ u"he", u"HE" },
-		LangMapping{ u"in", u"ID" },
-		LangMapping{ u"id", u"ID" },
+		LangMapping{ "zh-hans", "ZH-HANS" },
+		LangMapping{ "zh-cn", "ZH-HANS" },
+		LangMapping{ "zh-sg", "ZH-HANS" },
+		LangMapping{ "zh", "ZH-HANS" },
+		LangMapping{ "zh-hant", "ZH-HANT" },
+		LangMapping{ "zh-tw", "ZH-HANT" },
+		LangMapping{ "zh-hk", "ZH-HANT" },
+		LangMapping{ "zh-mo", "ZH-HANT" },
+		LangMapping{ "en", "EN" },
+		LangMapping{ "en-us", "EN-US" },
+		LangMapping{ "en-gb", "EN-GB" },
+		LangMapping{ "en-uk", "EN-GB" },
+		LangMapping{ "pt", "PT" },
+		LangMapping{ "pt-br", "PT-BR" },
+		LangMapping{ "pt-pt", "PT-PT" },
+		LangMapping{ "es-419", "ES-419" },
+		LangMapping{ "no", "NB" },
+		LangMapping{ "nb", "NB" },
+		LangMapping{ "iw", "HE" },
+		LangMapping{ "he", "HE" },
+		LangMapping{ "in", "ID" },
+		LangMapping{ "id", "ID" },
 	};
 	for (const auto &entry : kTargetMappings) {
-		if (normalized == entry.input) {
-			return entry.output.toString();
+		if (normalized == QLatin1String(entry.input)) {
+			return QString::fromLatin1(entry.output);
 		}
 	}
 
@@ -88,16 +94,16 @@ struct LangMapping {
 	const auto base = (dash > 0) ? normalized.left(dash) : normalized;
 
 	constexpr auto kSourceMappings = std::array{
-		LangMapping{ u"no", u"NB" },
-		LangMapping{ u"nb", u"NB" },
-		LangMapping{ u"iw", u"HE" },
-		LangMapping{ u"he", u"HE" },
-		LangMapping{ u"in", u"ID" },
-		LangMapping{ u"id", u"ID" },
+		LangMapping{ "no", "NB" },
+		LangMapping{ "nb", "NB" },
+		LangMapping{ "iw", "HE" },
+		LangMapping{ "he", "HE" },
+		LangMapping{ "in", "ID" },
+		LangMapping{ "id", "ID" },
 	};
 	for (const auto &entry : kSourceMappings) {
-		if (base == entry.input) {
-			return entry.output.toString();
+		if (base == QLatin1String(entry.input)) {
+			return QString::fromLatin1(entry.output);
 		}
 	}
 
@@ -105,21 +111,21 @@ struct LangMapping {
 }
 
 [[nodiscard]] bool SupportsDeepLFormality(const QString &mappedTargetLang) {
-	constexpr auto kSupported = std::array<QStringView, 11>{
-		u"DE",
-		u"FR",
-		u"IT",
-		u"ES",
-		u"NL",
-		u"PL",
-		u"PT",
-		u"PT-BR",
-		u"PT-PT",
-		u"JA",
-		u"RU",
+	constexpr auto kSupported = std::array{
+		"DE",
+		"FR",
+		"IT",
+		"ES",
+		"NL",
+		"PL",
+		"PT",
+		"PT-BR",
+		"PT-PT",
+		"JA",
+		"RU",
 	};
-	for (const auto &code : kSupported) {
-		if (mappedTargetLang == code) {
+	for (const auto code : kSupported) {
+		if (mappedTargetLang == QLatin1String(code)) {
 			return true;
 		}
 	}
@@ -151,7 +157,8 @@ struct LangMapping {
 		bool isDeepLx) {
 	auto parseError = QJsonParseError();
 	const auto doc = QJsonDocument::fromJson(body, &parseError);
-	if ((parseError.error != QJsonParseError::NoError) || !doc.isObject()) {
+	if ((parseError.error != QJsonParseError::NoError)
+		|| !doc.isObject()) {
 		return QString();
 	}
 	const auto obj = doc.object();
@@ -170,8 +177,10 @@ struct LangMapping {
 	const auto translationsVal = obj.value(u"translations"_q);
 	if (translationsVal.isArray()) {
 		const auto translations = translationsVal.toArray();
-		if (!translations.isEmpty() && translations.at(0).isObject()) {
-			const auto textVal = translations.at(0).toObject().value(u"text"_q);
+		if (!translations.isEmpty()
+			&& translations.at(0).isObject()) {
+			const auto first = translations.at(0).toObject();
+			const auto textVal = first.value(u"text"_q);
 			if (textVal.isString()) {
 				return textVal.toString();
 			}
@@ -222,7 +231,7 @@ QPointer<QNetworkReply> DeepLTranslator::startSingleTranslation(
 	const auto &settings = AyuSettings::getInstance();
 	const auto mode = settings.deepLMode();
 	const auto isDeepLx = (mode == DeepLMode::DeepLX);
-	const auto apiKey = AyuSecrets::deepLApiKey().trimmed();
+	const auto apiKey = SanitizeHeaderToken(AyuSecrets::deepLApiKey());
 	const auto sourceLang = MapDeepLSourceLang(fromLang);
 
 	auto url = QUrl();
@@ -243,7 +252,9 @@ QPointer<QNetworkReply> DeepLTranslator::startSingleTranslation(
 
 	const auto encoded = Html::encodeForTranslation(
 		text,
-		isDeepLx ? Html::MarkupFormat::Plain : Html::MarkupFormat::Html);
+		isDeepLx
+			? Html::MarkupFormat::Plain
+			: Html::MarkupFormat::Html);
 
 	auto payload = QJsonObject();
 	if (isDeepLx) {
@@ -272,11 +283,16 @@ QPointer<QNetworkReply> DeepLTranslator::startSingleTranslation(
 		}
 	}
 
-	const auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+	const auto body = QJsonDocument(payload).toJson(
+		QJsonDocument::Compact);
 
 	auto req = QNetworkRequest(url);
-	req.setHeader(QNetworkRequest::UserAgentHeader, randomDesktopUserAgent());
-	req.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_q);
+	req.setHeader(
+		QNetworkRequest::UserAgentHeader,
+		randomDesktopUserAgent());
+	req.setHeader(
+		QNetworkRequest::ContentTypeHeader,
+		u"application/json"_q);
 	req.setRawHeader(
 		QByteArrayLiteral("Accept"),
 		QByteArrayLiteral("application/json"));
@@ -291,6 +307,18 @@ QPointer<QNetworkReply> DeepLTranslator::startSingleTranslation(
 
 	applyAppProxy(_nam);
 	QPointer<QNetworkReply> reply = _nam.post(req, body);
+
+	QObject::connect(
+		reply,
+		&QNetworkReply::downloadProgress,
+		reply,
+		[reply](qint64 received, qint64 total) {
+			if (reply
+				&& ((received > kMaxDeepLResponseBytes)
+					|| (total > kMaxDeepLResponseBytes))) {
+				reply->abort();
+			}
+		});
 
 	const auto timer = new QTimer(reply);
 	timer->setSingleShot(true);
@@ -320,9 +348,9 @@ QPointer<QNetworkReply> DeepLTranslator::startSingleTranslation(
 			const auto statusCode = statusAttr.isValid()
 				? statusAttr.toInt()
 				: 0;
-			if ((reply->error() != QNetworkReply::NoError)
-				|| ((statusCode != 0)
-					&& ((statusCode < 200) || (statusCode >= 300)))) {
+			const auto httpBad = (statusCode != 0)
+				&& ((statusCode < 200) || (statusCode >= 300));
+			if ((reply->error() != QNetworkReply::NoError) || httpBad) {
 				if (onFail) {
 					onFail();
 				}

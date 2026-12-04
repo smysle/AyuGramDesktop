@@ -25,8 +25,7 @@ public:
 	[[nodiscard]] QSet<QString> supportedLanguages() const override;
 
 	[[nodiscard]] QPointer<QNetworkReply> startSingleTranslation(
-		const MultiThreadArgs &args
-	) override;
+		const MultiThreadArgs &args) override;
 
 private:
 	explicit YandexTranslator(QObject *parent = nullptr);

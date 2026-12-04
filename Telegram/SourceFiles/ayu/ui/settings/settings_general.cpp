@@ -7,14 +7,13 @@
 #include "ayu/ui/settings/settings_general.h"
 
 #include "lang_auto.h"
-#include "ayu/ayu_settings.h"
 #include "ayu/ui/boxes/link_preview_rules_box.h"
 #include "ayu/ui/boxes/llm_settings_box.h"
 #include "ayu/ui/settings/ayu_builder.h"
 #include "ayu/ui/settings/settings_ayu_utils.h"
 #include "ayu/ui/settings/settings_main.h"
+#include "ayu/ayu_settings.h"
 #include "base/platform/base_platform_info.h"
-#include "core/application.h"
 #include "lang/lang_text_entity.h"
 #include "platform/platform_translate_provider.h"
 #include "settings/settings_builder.h"
@@ -23,7 +22,6 @@
 #include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/vertical_layout.h"
-#include "window/window_controller.h"
 #include "window/window_session_controller.h"
 
 #include "styles/style_menu_icons.h"

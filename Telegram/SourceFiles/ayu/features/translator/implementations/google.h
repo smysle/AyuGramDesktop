@@ -27,8 +27,7 @@ public:
 	}
 
 	[[nodiscard]] QPointer<QNetworkReply> startSingleTranslation(
-		const MultiThreadArgs &args
-	) override;
+		const MultiThreadArgs &args) override;
 
 private:
 	explicit GoogleTranslator(QObject *parent = nullptr);

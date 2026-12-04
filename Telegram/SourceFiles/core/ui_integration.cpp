@@ -500,7 +500,8 @@ bool UiIntegration::handleUrlClick(
 		LOG(("AyuGram: Blocked opening unsafe url: %1").arg(url));
 		return true;
 	}
-	if (AyuSettings::getInstance().stripUrlTrackingParams()) {
+	if (!context.value<ClickHandlerContext>().keepWebAuthTokens
+		&& AyuSettings::getInstance().stripUrlTrackingParams()) {
 		url = Ayu::UrlHygiene::stripTrackingParams(url);
 	}
 

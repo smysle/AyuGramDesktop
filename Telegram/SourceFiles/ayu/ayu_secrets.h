@@ -14,7 +14,6 @@ void load();
 void ensureLoaded();
 void save();
 void finish();
-void clear();
 
 [[nodiscard]] QString llmApiKeys();
 void setLlmApiKeys(const QString &val);

@@ -182,9 +182,10 @@ bool isBlocked(const not_null<HistoryItem*> item) {
 
 	if (settings.hideRepliesToBlocked() && !item->out()) {
 		if (const auto reply = item->Get<HistoryMessageReply>()) {
-			// Skip forum topic routing headers that aren't replies to a message.
 			const auto isTopicRootHeader = reply->topicPost()
 				&& !reply->externalPeerId()
+				&& !reply->fields().externalSenderId
+				&& !reply->manualQuote()
 				&& (reply->messageId() == reply->topMessageId());
 			if (!isTopicRootHeader) {
 				PeerData *repliedFrom = nullptr;

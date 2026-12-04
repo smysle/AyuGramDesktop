@@ -20,7 +20,7 @@ class QNetworkAccessManager;
 
 namespace Main {
 class Session;
-}
+} // namespace Main
 
 namespace Ayu::Translator {
 
@@ -56,7 +56,7 @@ struct ParsedData
 
 struct StartTranslationArgs
 {
-	Main::Session *session;
+	Main::Session *session = nullptr;
 
 	PassedData requestData;
 	ParsedData parsedData;
@@ -97,6 +97,7 @@ public:
 	virtual void startTranslation(
 		const StartTranslationArgs &args
 	) = 0;
+
 };
 
 class MultiThreadTranslator : public BaseTranslator
@@ -121,6 +122,7 @@ public:
 	[[nodiscard]] virtual QPointer<QNetworkReply> startSingleTranslation(
 		const MultiThreadArgs &args
 	) = 0;
+
 };
 
-}
+} // namespace Ayu::Translator

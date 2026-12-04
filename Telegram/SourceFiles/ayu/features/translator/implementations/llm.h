@@ -44,16 +44,10 @@ public:
 		const MultiThreadArgs &args) override;
 
 	void fetchModels(
-		Fn<void(std::vector<QString>)> onSuccess,
-		Fn<void(QString)> onFail);
-	void fetchModels(
 		const RequestConfig &config,
 		Fn<void(std::vector<QString>)> onSuccess,
 		Fn<void(QString)> onFail);
 
-	void testConnection(
-		Fn<void(QString)> onSuccess,
-		Fn<void(QString)> onFail);
 	void testConnection(
 		const RequestConfig &config,
 		Fn<void(QString)> onSuccess,
@@ -64,7 +58,7 @@ private:
 
 	[[nodiscard]] static RequestConfig CurrentConfig();
 	[[nodiscard]] QString pickNextKey(const QString &rawKeys);
-	[[nodiscard]] QPointer<QNetworkReply> sendTranslationRequest(
+	QPointer<QNetworkReply> sendTranslationRequest(
 		const RequestConfig &config,
 		const MultiThreadArgs &args,
 		Fn<void(QString)> onDetailedFail);

@@ -7,6 +7,7 @@
 #include "ayu/features/translator/implementations/yandex.h"
 
 #include "ayu/features/translator/html_parser.h"
+#include "lang/lang_text_entity.h"
 
 #include <QtCore/QPointer>
 #include <QtCore/QTimer>
@@ -15,9 +16,17 @@
 #include <QtCore/QUuid>
 #include <QtNetwork/QNetworkReply>
 #include <QtNetwork/QNetworkRequest>
-#include <memory>
 
 namespace Ayu::Translator {
+namespace {
+
+constexpr auto kYandexTimeoutMs = 15000;
+constexpr auto kMaxYandexResponseBytes = qint64(4 * 1024 * 1024);
+constexpr auto kYandexUserAgent
+	= "ru.yandex.translate/21.15.4.21402814 "
+	"(Xiaomi Redmi K20 Pro; Android 11)";
+
+} // namespace
 
 YandexTranslator &YandexTranslator::instance() {
 	static YandexTranslator inst;
@@ -89,7 +98,7 @@ QPointer<QNetworkReply> YandexTranslator::startSingleTranslation(
 	QNetworkRequest req(url);
 	req.setHeader(
 		QNetworkRequest::UserAgentHeader,
-		u"ru.yandex.translate/21.15.4.21402814 (Xiaomi Redmi K20 Pro; Android 11)"_q);
+		QString::fromLatin1(kYandexUserAgent));
 	req.setHeader(
 		QNetworkRequest::ContentTypeHeader,
 		u"application/x-www-form-urlencoded"_q);
@@ -97,26 +106,32 @@ QPointer<QNetworkReply> YandexTranslator::startSingleTranslation(
 	QUrlQuery postData;
 	postData.addQueryItem(u"lang"_q, to);
 	postData.addQueryItem(u"text"_q, encoded.encoded);
-	const auto postDataEncoded = postData.toString(QUrl::FullyEncoded).toUtf8();
+	const auto postDataEncoded = postData.toString(
+		QUrl::FullyEncoded).toUtf8();
 
 	applyAppProxy(_nam);
 	QPointer<QNetworkReply> reply = _nam.post(req, postDataEncoded);
 
-	auto timer = new QTimer(reply);
-	timer->setSingleShot(true);
-	timer->setInterval(15000);
 	QObject::connect(
-		timer,
-		&QTimer::timeout,
 		reply,
-		[reply] {
-			if (!reply) {
-				return;
-			}
-			if (reply->isRunning()) {
+		&QNetworkReply::downloadProgress,
+		reply,
+		[reply](qint64 received, qint64 total) {
+			if (reply
+				&& ((received > kMaxYandexResponseBytes)
+					|| (total > kMaxYandexResponseBytes))) {
 				reply->abort();
 			}
 		});
+
+	const auto timer = new QTimer(reply);
+	timer->setSingleShot(true);
+	timer->setInterval(kYandexTimeoutMs);
+	QObject::connect(timer, &QTimer::timeout, reply, [reply] {
+		if (reply && reply->isRunning()) {
+			reply->abort();
+		}
+	});
 	timer->start();
 
 	QObject::connect(
@@ -128,13 +143,18 @@ QPointer<QNetworkReply> YandexTranslator::startSingleTranslation(
 				return;
 			}
 			timer->stop();
-			const auto guard = std::unique_ptr<
-				QNetworkReply,
-				void(*)(QNetworkReply*)>(
-					reply,
-					[](QNetworkReply *r) { r->deleteLater(); });
+			const auto guard = gsl::finally([reply] {
+				reply->deleteLater();
+			});
 
-			if (reply->error() != QNetworkReply::NoError) {
+			const auto statusAttr = reply->attribute(
+				QNetworkRequest::HttpStatusCodeAttribute);
+			const auto statusCode = statusAttr.isValid()
+				? statusAttr.toInt()
+				: 0;
+			const auto httpBad = (statusCode != 0)
+				&& ((statusCode < 200) || (statusCode >= 300));
+			if ((reply->error() != QNetworkReply::NoError) || httpBad) {
 				if (onFail) {
 					onFail();
 				}
@@ -143,8 +163,8 @@ QPointer<QNetworkReply> YandexTranslator::startSingleTranslation(
 
 			const auto body = reply->readAll();
 			auto ok = false;
-			const auto translatedText = parseJsonPath(body, u"text"_q, &ok);
-			if (!ok) {
+			const auto translated = parseJsonPath(body, u"text"_q, &ok);
+			if (!ok || translated.trimmed().isEmpty()) {
 				if (onFail) {
 					onFail();
 				}
@@ -152,8 +172,8 @@ QPointer<QNetworkReply> YandexTranslator::startSingleTranslation(
 			}
 			if (onSuccess) {
 				onSuccess(shouldWrapInHtml()
-					? Html::decodeFromTranslation(translatedText, encoded)
-					: TextWithEntities{ translatedText });
+					? Html::decodeFromTranslation(translated, encoded)
+					: tr::marked(translated));
 			}
 		});
 

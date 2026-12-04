@@ -13,13 +13,11 @@
 #include "ui/boxes/single_choice_box.h"
 #include "ui/layers/generic_box.h"
 #include "ui/layers/show.h"
-#include "ui/toast/toast.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/fields/password_input.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
-#include "ui/wrap/padding_wrap.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/rp_widget.h"
@@ -73,7 +71,7 @@ constexpr auto kDefaultTemperature = 0.3;
 	text.replace(QChar(','), QChar('.'));
 	auto ok = false;
 	const auto parsed = text.toDouble(&ok);
-	if (!ok || (parsed < 0.0) || (parsed > 2.0)) {
+	if (!ok || !(parsed >= 0.0) || !(parsed <= 2.0)) {
 		return false;
 	}
 	out = parsed;
@@ -95,9 +93,7 @@ constexpr auto kDefaultTemperature = 0.3;
 
 } // namespace
 
-LlmSettingsBox::LlmSettingsBox(QWidget *parent)
-: Ui::BoxContent() {
-	Q_UNUSED(parent);
+LlmSettingsBox::LlmSettingsBox(QWidget*) {
 }
 
 void LlmSettingsBox::prepare() {
@@ -113,11 +109,8 @@ void LlmSettingsBox::setInnerFocus() {
 void LlmSettingsBox::setupContent() {
 	setTitle(tr::ayu_LlmSettingsTitle());
 
-	auto wrap = object_ptr<Ui::VerticalLayout>(this);
-	const auto container = wrap.data();
-	setInnerWidget(object_ptr<Ui::OverrideMargins>(
-		this,
-		std::move(wrap)));
+	const auto container = setInnerWidget(
+		object_ptr<Ui::VerticalLayout>(this));
 
 	setupLlmSection(container);
 
@@ -175,6 +168,21 @@ void LlmSettingsBox::setupLlmSection(not_null<Ui::VerticalLayout*> container) {
 
 	Ui::AddSkip(container);
 
+	const auto wireInput = [&](
+			not_null<Ui::InputField*> field,
+			bool submitOnEnter) {
+		field->cancelled(
+		) | rpl::on_next([=] {
+			closeBox();
+		}, field->lifetime());
+		if (submitOnEnter) {
+			field->submits(
+			) | rpl::on_next([=] {
+				save();
+			}, field->lifetime());
+		}
+	};
+
 	_llmUrlField = container->add(
 		object_ptr<Ui::InputField>(
 			container,
@@ -183,6 +191,11 @@ void LlmSettingsBox::setupLlmSection(not_null<Ui::VerticalLayout*> container) {
 			tr::ayu_LlmApiUrl(),
 			settings.llmApiUrl()),
 		st::boxRowPadding);
+	_llmUrlField->setInputMethodHints(
+		Qt::ImhUrlCharactersOnly
+		| Qt::ImhNoAutoUppercase
+		| Qt::ImhNoPredictiveText);
+	wireInput(_llmUrlField, true);
 
 	formatGroup->setChangedCallback([=](LlmApiFormat value) {
 		const auto prevDefault = DefaultUrlForFormat(_llmFormat);
@@ -206,6 +219,9 @@ void LlmSettingsBox::setupLlmSection(not_null<Ui::VerticalLayout*> container) {
 			tr::ayu_LlmModel(),
 			settings.llmModel()),
 		st::boxRowPadding);
+	_llmModelField->setInputMethodHints(
+		Qt::ImhNoAutoUppercase | Qt::ImhNoPredictiveText);
+	wireInput(_llmModelField, true);
 
 	Ui::AddSkip(container);
 
@@ -226,6 +242,11 @@ void LlmSettingsBox::setupLlmSection(not_null<Ui::VerticalLayout*> container) {
 		container,
 		tr::ayu_LlmApiKeys(),
 		AyuSecrets::llmApiKeys());
+	QObject::connect(
+		_llmKeysField,
+		&Ui::MaskedInputField::submitted,
+		this,
+		[=] { save(); });
 
 	Ui::AddSkip(container);
 
@@ -237,6 +258,9 @@ void LlmSettingsBox::setupLlmSection(not_null<Ui::VerticalLayout*> container) {
 			tr::ayu_LlmTemperature(),
 			QString::number(settings.llmTemperature(), 'g', 3)),
 		st::boxRowPadding);
+	_llmTemperatureField->setInputMethodHints(
+		Qt::ImhFormattedNumbersOnly | Qt::ImhNoPredictiveText);
+	wireInput(_llmTemperatureField, true);
 
 	Ui::AddSkip(container);
 
@@ -249,6 +273,7 @@ void LlmSettingsBox::setupLlmSection(not_null<Ui::VerticalLayout*> container) {
 			settings.llmSystemPrompt()),
 		st::boxRowPadding);
 	_llmPromptField->setSubmitSettings(Ui::InputField::SubmitSettings::None);
+	wireInput(_llmPromptField, false);
 
 	Ui::AddSkip(container);
 
@@ -279,7 +304,11 @@ void LlmSettingsBox::setupLlmSection(not_null<Ui::VerticalLayout*> container) {
 			object_ptr<Ui::FlatLabel>(
 				container,
 				st::boxDividerLabel),
-			st::boxRowPadding));
+			style::margins(
+				st::boxRowPadding.left(),
+				st::defaultVerticalListSkip,
+				st::boxRowPadding.right(),
+				0)));
 	_statusWrap->hide(anim::type::instant);
 }
 
@@ -322,6 +351,18 @@ void LlmSettingsBox::setupDeepLSection(not_null<Ui::VerticalLayout*> container) 
 			tr::ayu_DeepLxCustomApi(),
 			settings.deepLxCustomApi()),
 		st::boxRowPadding);
+	_deepLxUrlField->setInputMethodHints(
+		Qt::ImhUrlCharactersOnly
+		| Qt::ImhNoAutoUppercase
+		| Qt::ImhNoPredictiveText);
+	_deepLxUrlField->cancelled(
+	) | rpl::on_next([=] {
+		closeBox();
+	}, _deepLxUrlField->lifetime());
+	_deepLxUrlField->submits(
+	) | rpl::on_next([=] {
+		save();
+	}, _deepLxUrlField->lifetime());
 	Ui::AddSkip(_deepLxUrlWrap->entity());
 	if (_deepLMode != DeepLMode::DeepLX) {
 		_deepLxUrlWrap->hide(anim::type::instant);
@@ -373,14 +414,19 @@ void LlmSettingsBox::setupDeepLSection(not_null<Ui::VerticalLayout*> container) 
 		container,
 		tr::ayu_DeepLApiKey(),
 		AyuSecrets::deepLApiKey());
+	QObject::connect(
+		_deepLKeyField,
+		&Ui::MaskedInputField::submitted,
+		this,
+		[=] { save(); });
 }
 
-void LlmSettingsBox::showStatus(const QString &text, bool toast) {
+void LlmSettingsBox::showStatus(const QString &text) {
 	if (_statusWrap) {
 		_statusWrap->entity()->setText(text);
 		_statusWrap->toggle(!text.isEmpty(), anim::type::normal);
 	}
-	if (toast && !text.isEmpty()) {
+	if (!text.isEmpty()) {
 		uiShow()->showToast(text);
 	}
 }
@@ -415,14 +461,14 @@ void LlmSettingsBox::fetchModels() {
 				_fetchModelsButton->setDisabled(false);
 			}
 			if (models.empty()) {
-				showStatus(tr::ayu_LlmFetchModelsFailed(tr::now), true);
+				showStatus(tr::ayu_LlmFetchModelsFailed(tr::now));
 				return;
 			}
 			if (models.size() == 1) {
 				if (_llmModelField) {
 					_llmModelField->setText(models.front());
 				}
-				showStatus(models.front(), true);
+				showStatus(models.front());
 				return;
 			}
 			const auto currentModel = _llmModelField
@@ -458,7 +504,7 @@ void LlmSettingsBox::fetchModels() {
 			const auto message = error.isEmpty()
 				? tr::ayu_LlmFetchModelsFailed(tr::now)
 				: (tr::ayu_LlmFetchModelsFailed(tr::now) + u" "_q + error);
-			showStatus(message, true);
+			showStatus(message);
 		}));
 }
 
@@ -498,7 +544,7 @@ void LlmSettingsBox::testConnection() {
 				tr::now,
 				lt_result,
 				snippet);
-			showStatus(message, true);
+			showStatus(message);
 		}),
 		crl::guard(this, [=](QString error) {
 			_testingConnection = false;
@@ -508,7 +554,7 @@ void LlmSettingsBox::testConnection() {
 			const auto message = error.isEmpty()
 				? tr::ayu_LlmTestFailed(tr::now)
 				: (tr::ayu_LlmTestFailed(tr::now) + u" "_q + error);
-			showStatus(message, true);
+			showStatus(message);
 		}));
 }
 

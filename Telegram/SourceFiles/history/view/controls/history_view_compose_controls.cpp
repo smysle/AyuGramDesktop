@@ -4244,12 +4244,20 @@ void ComposeControls::setupSendMenu(
 			|| action.type == ActionType::RemoveCover) {
 			_header->mediaEditManagerApply(action);
 		} else if (action.type == ActionType::TranslateDraft) {
-			if (_session) {
+			if (_history) {
+				const auto targetHistory = _history;
+				auto draft = prepareTextForEditMsg();
+				const auto originalText = draft.text;
 				Ayu::Translator::ShowTranslateDraftBox(
 					_show,
 					_session,
-					prepareTextForEditMsg(),
+					std::move(draft),
 					crl::guard(_wrap.get(), [=](TextWithEntities result) {
+						if ((_history != targetHistory)
+							|| _field->isHidden()
+							|| (prepareTextForEditMsg().text != originalText)) {
+							return;
+						}
 						setFieldText({
 							result.text,
 							TextUtilities::ConvertEntitiesToTextTags(
@@ -4278,8 +4286,8 @@ void ComposeControls::setupSendMenu(
 			result.replyToForward = (button == _send.get())
 				&& canReplyToForward();
 			result.translateDraft = (button == _send.get())
-				&& !_field->isHidden()
-				&& HasSendText(_field);
+				&& _history
+				&& hasVisibleSendText();
 			return result;
 		},
 		sendAction,

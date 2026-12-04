@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "ayu/features/url_hygiene/url_hygiene.h"
 
+#include "base/flat_map.h"
 #include "base/flat_set.h"
 #include "unicode/regex.h"
 
@@ -13,14 +14,16 @@
 #include <QtCore/QUrl>
 #include <array>
 #include <memory>
+#include <mutex>
 #include <optional>
-#include <string>
 
 namespace Ayu::UrlHygiene {
 namespace {
 
 constexpr auto kMaxHostLength = 253;
 constexpr auto kMaxDnsLabelLength = 63;
+constexpr auto kMaxRegexCacheEntries = size_t(64);
+constexpr auto kMaxRewrittenUrlLength = 8192;
 constexpr auto kRegexTimeLimitSteps = int32_t(2000);
 constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 
@@ -61,7 +64,7 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 		}
 	}
 	const auto ace = QUrl::toAce(host);
-	if (ace.isEmpty()) {
+	if (ace.isEmpty() || ace.size() > kMaxHostLength) {
 		return false;
 	}
 	const auto labels = QString::fromLatin1(ace).split(u'.');
@@ -113,15 +116,17 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 	return true;
 }
 
-[[nodiscard]] std::unique_ptr<icu::RegexPattern> CompileRegexPattern(
+[[nodiscard]] std::shared_ptr<const icu::RegexPattern> CompileRegexPattern(
 		const QString &pattern) {
 	if (pattern.isEmpty()) {
 		return nullptr;
 	}
 	auto status = U_ZERO_ERROR;
-	const auto icuPattern = icu::UnicodeString::fromUTF8(
-		pattern.toStdString());
-	auto compiled = std::unique_ptr<icu::RegexPattern>(
+	const auto icuPattern = icu::UnicodeString(
+		false,
+		reinterpret_cast<const UChar*>(pattern.constData()),
+		static_cast<int32_t>(pattern.size()));
+	auto compiled = std::shared_ptr<const icu::RegexPattern>(
 		icu::RegexPattern::compile(
 			icuPattern,
 			UREGEX_CASE_INSENSITIVE,
@@ -129,6 +134,34 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 	if (U_FAILURE(status) || !compiled) {
 		return nullptr;
 	}
+	return compiled;
+}
+
+[[nodiscard]] std::shared_ptr<const icu::RegexPattern> GetCompiledRegexPattern(
+		const QString &pattern) {
+	if (pattern.isEmpty()) {
+		return nullptr;
+	}
+	static auto mutex = std::mutex();
+	static auto cache = base::flat_map<
+		QString,
+		std::shared_ptr<const icu::RegexPattern>>();
+	{
+		const auto lock = std::lock_guard(mutex);
+		const auto it = cache.find(pattern);
+		if (it != cache.end()) {
+			return it->second;
+		}
+	}
+	auto compiled = CompileRegexPattern(pattern);
+	if (!compiled) {
+		return nullptr;
+	}
+	const auto lock = std::lock_guard(mutex);
+	if (cache.size() >= kMaxRegexCacheEntries) {
+		cache.clear();
+	}
+	cache.emplace(pattern, compiled);
 	return compiled;
 }
 
@@ -140,7 +173,10 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 		const icu::RegexPattern &pattern,
 		const QString &input,
 		const QString &replacement) {
-	const auto icuInput = icu::UnicodeString::fromUTF8(input.toStdString());
+	const auto icuInput = icu::UnicodeString(
+		false,
+		reinterpret_cast<const UChar*>(input.constData()),
+		static_cast<int32_t>(input.size()));
 	auto status = U_ZERO_ERROR;
 	const auto matcher = std::unique_ptr<icu::RegexMatcher>(
 		pattern.matcher(icuInput, status));
@@ -156,19 +192,25 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 	if (U_FAILURE(status) || !matched) {
 		return std::nullopt;
 	}
-	const auto icuReplacement = icu::UnicodeString::fromUTF8(
-		replacement.toStdString());
+	const auto icuReplacement = icu::UnicodeString(
+		false,
+		reinterpret_cast<const UChar*>(replacement.constData()),
+		static_cast<int32_t>(replacement.size()));
 	auto output = icu::UnicodeString();
 	matcher->appendReplacement(output, icuReplacement, status);
 	if (U_FAILURE(status)) {
 		return std::nullopt;
 	}
 	matcher->appendTail(output);
-	auto utf8 = std::string();
-	output.toUTF8String(utf8);
-	return QString::fromUtf8(
-		utf8.data(),
-		static_cast<qsizetype>(utf8.size()));
+	if (output.isBogus() || output.length() > kMaxRewrittenUrlLength) {
+		return std::nullopt;
+	}
+	if (output.isEmpty()) {
+		return QString();
+	}
+	return QString(
+		reinterpret_cast<const QChar*>(output.getBuffer()),
+		static_cast<qsizetype>(output.length()));
 }
 
 [[nodiscard]] std::optional<QString> MatchHostReplacement(
@@ -201,7 +243,10 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 	if (ruleHost == u"tiktok.com"_q
 		&& urlHost.endsWith(u".tiktok.com"_q)) {
 		const auto sub = urlHost.left(urlHost.size() - ruleHost.size());
-		return sub + replacementHost;
+		const auto candidate = sub + replacementHost;
+		if (IsValidHostName(candidate)) {
+			return candidate;
+		}
 	}
 	return std::nullopt;
 }
@@ -235,7 +280,7 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 		|| !IsSafeRegexReplacement(replacement)) {
 		return std::nullopt;
 	}
-	const auto compiled = CompileRegexPattern(pattern);
+	const auto compiled = GetCompiledRegexPattern(pattern);
 	if (!compiled) {
 		return std::nullopt;
 	}
@@ -324,6 +369,26 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 	return false;
 }
 
+[[nodiscard]] bool IsBilibiliHost(const QString &host) {
+	return (host == u"bilibili.com"_q)
+		|| host.endsWith(u".bilibili.com"_q)
+		|| (host == u"b23.tv"_q)
+		|| host.endsWith(u".b23.tv"_q);
+}
+
+[[nodiscard]] bool IsSignedQueryParam(const QString &key) {
+	static const auto kSignedKeys = base::flat_set<QString>{
+		u"hmac"_q,
+		u"sig"_q,
+		u"signature"_q,
+		u"x-amz-signature"_q,
+		u"x-cos-signature"_q,
+		u"x-goog-signature"_q,
+		u"x-oss-signature"_q,
+	};
+	return kSignedKeys.contains(key);
+}
+
 [[nodiscard]] bool IsTwitterHost(const QString &host) {
 	return (host == u"x.com"_q)
 		|| host.endsWith(u".x.com"_q)
@@ -364,7 +429,6 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 		}
 	}
 	static const auto kTrackingExact = base::flat_set<QString>{
-		u"bbid"_q,
 		u"dclid"_q,
 		u"fbclid"_q,
 		u"from_spmid"_q,
@@ -385,7 +449,6 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 		u"share_times"_q,
 		u"si"_q,
 		u"spm_id_from"_q,
-		u"ts"_q,
 		u"ttclid"_q,
 		u"twclid"_q,
 		u"vd_source"_q,
@@ -394,6 +457,11 @@ constexpr auto kRegexStackLimitBytes = int32_t(256 * 1024);
 	};
 	if (kTrackingExact.contains(key)) {
 		return true;
+	}
+	if (IsBilibiliHost(host)) {
+		if (key == u"ts"_q || key == u"bbid"_q) {
+			return true;
+		}
 	}
 	if (IsTwitterHost(host)) {
 		if (key == u"s"_q) {
@@ -507,6 +575,9 @@ ParseRulesResult parseRulesFromEditor(const QString &text) {
 			const auto body = content.mid(regexPrefix.size());
 			const auto eq = body.indexOf(u'=');
 			if (eq <= 0) {
+				if (!enabled) {
+					continue;
+				}
 				result.errorLine = lineNumber;
 				return result;
 			}
@@ -516,6 +587,9 @@ ParseRulesResult parseRulesFromEditor(const QString &text) {
 				|| replacement.isEmpty()
 				|| !IsSafeRegexReplacement(replacement)
 				|| !IsValidRegexPattern(pattern)) {
+				if (!enabled) {
+					continue;
+				}
 				result.errorLine = lineNumber;
 				return result;
 			}
@@ -529,12 +603,18 @@ ParseRulesResult parseRulesFromEditor(const QString &text) {
 		}
 		const auto eq = content.indexOf(u'=');
 		if (eq <= 0) {
+			if (!enabled) {
+				continue;
+			}
 			result.errorLine = lineNumber;
 			return result;
 		}
 		const auto match = NormalizeHost(content.left(eq));
 		const auto replacement = NormalizeHost(content.mid(eq + 1));
 		if (!IsValidHostName(match) || !IsValidHostName(replacement)) {
+			if (!enabled) {
+				continue;
+			}
 			result.errorLine = lineNumber;
 			return result;
 		}
@@ -576,6 +656,9 @@ QString stripTrackingParams(const QString &url) {
 		const auto rawKey = (eq >= 0) ? part.left(eq) : part;
 		const auto rawValue = (eq >= 0) ? part.mid(eq + 1) : QString();
 		const auto key = QUrl::fromPercentEncoding(rawKey.toUtf8()).toLower();
+		if (IsSignedQueryParam(key)) {
+			return url;
+		}
 		const auto value = (eq >= 0)
 			? QUrl::fromPercentEncoding(rawValue.toUtf8())
 			: QString();
@@ -594,10 +677,11 @@ QString stripTrackingParams(const QString &url) {
 	while (!kept.isEmpty() && kept.last().isEmpty()) {
 		kept.removeLast();
 	}
-	const auto cleanedQuery = kept.isEmpty()
-		? QString()
-		: kept.join(u'&');
-	parsed.setQuery(cleanedQuery);
+	if (kept.isEmpty()) {
+		parsed.setQuery(QString());
+	} else {
+		parsed.setQuery(kept.join(u'&'), QUrl::StrictMode);
+	}
 	if (!parsed.isValid()) {
 		return url;
 	}

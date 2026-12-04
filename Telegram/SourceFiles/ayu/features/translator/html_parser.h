@@ -9,7 +9,6 @@
 #include "ui/text/text_entity.h"
 
 #include <QtCore/QString>
-#include <vector>
 
 namespace Ayu::Translator::Html {
 
@@ -34,11 +33,5 @@ struct EncodedMessage {
 [[nodiscard]] TextWithEntities decodeFromTranslation(
 	const QString &translated,
 	const EncodedMessage &encoded);
-[[nodiscard]] std::vector<TextWithEntities> splitPreservingEntities(
-	const TextWithEntities &text,
-	int maxChunkLength);
-[[nodiscard]] TextWithEntities joinPreservingEntities(
-	const std::vector<TextWithEntities> &parts,
-	const QString &separator = u"\n"_q);
 
 } // namespace Ayu::Translator::Html

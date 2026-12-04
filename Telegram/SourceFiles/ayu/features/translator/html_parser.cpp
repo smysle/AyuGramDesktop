@@ -16,13 +16,15 @@ namespace Ayu::Translator::Html {
 namespace {
 
 constexpr auto kMaxEntitySearchLen = qsizetype(32);
+constexpr auto kMaxTagLength = qsizetype(8192);
+constexpr auto kMaxOpenTagDepth = size_t(64);
 
 struct NamedEntity {
 	QLatin1String name;
 	char16_t ch = 0;
 };
 
-constexpr auto kNamedEntities = std::array<NamedEntity, 24>{ {
+constexpr auto kNamedEntities = std::array<NamedEntity, 28>{ {
 	{ QLatin1String("amp", 3), u'&' },
 	{ QLatin1String("lt", 2), u'<' },
 	{ QLatin1String("gt", 2), u'>' },
@@ -47,6 +49,10 @@ constexpr auto kNamedEntities = std::array<NamedEntity, 24>{ {
 	{ QLatin1String("deg", 3), u'\u00B0' },
 	{ QLatin1String("middot", 6), u'\u00B7' },
 	{ QLatin1String("bull", 4), u'\u2022' },
+	{ QLatin1String("euro", 4), u'\u20AC' },
+	{ QLatin1String("pound", 5), u'\u00A3' },
+	{ QLatin1String("yen", 3), u'\u00A5' },
+	{ QLatin1String("cent", 4), u'\u00A2' },
 } };
 
 constexpr auto kKnownHtmlTags = std::array<QLatin1String, 16>{ {
@@ -432,15 +438,21 @@ void AppendCloseTag(QString &out, EntityType type) {
 [[nodiscard]] bool TryParseTag(
 		QStringView view,
 		qsizetype pos,
+		bool &noMoreComments,
 		ParsedTag &tag,
 		qsizetype &nextPos) {
 	const auto len = view.size();
 	if (pos + 1 >= len) {
 		return false;
 	}
-	if (view.mid(pos).startsWith(u"<!--"_q)) {
-		const auto endRel = view.mid(pos + 4).indexOf(u"-->"_q);
+	if (view.mid(pos).startsWith(QLatin1String("<!--", 4))) {
+		if (noMoreComments) {
+			return false;
+		}
+		const auto endRel = view.mid(pos + 4).indexOf(
+			QLatin1String("-->", 3));
 		if (endRel < 0) {
+			noMoreComments = true;
 			return false;
 		}
 		tag = ParsedTag{ .isComment = true };
@@ -448,12 +460,13 @@ void AppendCloseTag(QString &out, EntityType type) {
 		return true;
 	}
 
+	const auto tagLimit = std::min(len, pos + kMaxTagLength);
 	auto p = pos + 1;
 	auto isClosing = false;
 	if (view[p] == QChar('/')) {
 		isClosing = true;
 		++p;
-		if (p >= len) {
+		if (p >= tagLimit) {
 			return false;
 		}
 	}
@@ -462,10 +475,11 @@ void AppendCloseTag(QString &out, EntityType type) {
 	}
 
 	const auto nameStart = p;
-	while (p < len && (IsAsciiAlphaNum(view[p]) || view[p] == QChar('-'))) {
+	while (p < tagLimit
+		&& (IsAsciiAlphaNum(view[p]) || view[p] == QChar('-'))) {
 		++p;
 	}
-	if (p < len
+	if (p < tagLimit
 		&& !view[p].isSpace()
 		&& view[p] != QChar('>')
 		&& view[p] != QChar('/')) {
@@ -479,7 +493,7 @@ void AppendCloseTag(QString &out, EntityType type) {
 
 	const auto attrsStart = p;
 	auto quote = QChar(0);
-	while (p < len) {
+	while (p < tagLimit) {
 		const auto c = view[p];
 		if (quote != QChar(0)) {
 			if (c == quote) {
@@ -494,7 +508,7 @@ void AppendCloseTag(QString &out, EntityType type) {
 		}
 		++p;
 	}
-	if (p >= len || view[p] != QChar('>')) {
+	if (p >= tagLimit || view[p] != QChar('>')) {
 		return false;
 	}
 
@@ -650,6 +664,38 @@ void AppendCloseTag(QString &out, EntityType type) {
 	return {};
 }
 
+void AlignSurrogateBounds(const QString &text, int &start, int &end) {
+	const auto len = int(text.size());
+	if ((start > 0)
+		&& (start < len)
+		&& text[start].isLowSurrogate()
+		&& text[start - 1].isHighSurrogate()) {
+		--start;
+	}
+	if ((end > start)
+		&& (end < len)
+		&& text[end].isLowSurrogate()
+		&& text[end - 1].isHighSurrogate()) {
+		++end;
+	}
+}
+
+[[nodiscard]] bool IsSafeFallbackHref(const QString &href) {
+	constexpr auto kSafePrefixes = std::array{
+		QLatin1String("http://", 7),
+		QLatin1String("https://", 8),
+		QLatin1String("tg://", 5),
+		QLatin1String("mailto:", 7),
+		QLatin1String("ton://", 6),
+	};
+	for (const auto &prefix : kSafePrefixes) {
+		if (href.startsWith(prefix, Qt::CaseInsensitive)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void SortEntities(EntitiesInText &entities) {
 	std::stable_sort(entities.begin(), entities.end(), [](
 			const EntityInText &a,
@@ -671,9 +717,10 @@ void NormalizeEntities(TextWithEntities &result) {
 	for (const auto &entity : result.entities) {
 		const auto rawStart = int64(entity.offset());
 		const auto rawEnd = rawStart + int64(entity.length());
-		const auto start = int(std::clamp(rawStart, int64(0), textLen));
-		const auto end = int(std::clamp(rawEnd, int64(start), textLen));
+		auto start = int(std::clamp(rawStart, int64(0), textLen));
+		auto end = int(std::clamp(rawEnd, int64(start), textLen));
 		if (end > start) {
+			AlignSurrogateBounds(result.text, start, end);
 			cleaned.push_back(EntityInText(
 				entity.type(),
 				start,
@@ -765,11 +812,12 @@ EncodedMessage encodeForTranslation(
 		}
 		const auto rawStart = int64(entity.offset());
 		const auto rawEnd = rawStart + int64(entity.length());
-		const auto start = int(std::clamp(rawStart, int64(0), int64(textLen)));
-		const auto end = int(std::clamp(rawEnd, int64(start), int64(textLen)));
+		auto start = int(std::clamp(rawStart, int64(0), int64(textLen)));
+		auto end = int(std::clamp(rawEnd, int64(start), int64(textLen)));
 		if (end <= start) {
 			continue;
 		}
+		AlignSurrogateBounds(text.text, start, end);
 		spans.push_back(IndexedSpan{
 			.start = start,
 			.end = end,
@@ -916,13 +964,14 @@ TextWithEntities decodeFromTranslation(
 		}
 	};
 
+	auto noMoreComments = false;
 	auto i = qsizetype(0);
 	while (i < len) {
 		const auto ch = view[i];
 		if (ch == QChar('<')) {
 			auto tag = ParsedTag();
 			auto nextPos = qsizetype(0);
-			if (TryParseTag(view, i, tag, nextPos)) {
+			if (TryParseTag(view, i, noMoreComments, tag, nextPos)) {
 				i = nextPos;
 				if (tag.isComment) {
 					continue;
@@ -952,12 +1001,15 @@ TextWithEntities decodeFromTranslation(
 					const auto matched = std::move(openStack.back());
 					openStack.pop_back();
 					finalizeSpan(matched, currentOffset);
-					for (auto it = reopen.rbegin(); it != reopen.rend(); ++it) {
+					for (auto it = reopen.rbegin()
+						; it != reopen.rend()
+						; ++it) {
 						openStack.push_back(std::move(*it));
 					}
 					continue;
 				}
-				if (tag.isSelfClosing) {
+				if (tag.isSelfClosing
+					|| (openStack.size() >= kMaxOpenTagDepth)) {
 					continue;
 				}
 
@@ -1034,13 +1086,16 @@ TextWithEntities decodeFromTranslation(
 					} else if (tag.name == u"blockquote"_q) {
 						span.type = EntityType::Blockquote;
 						if (attrs.hasExpandable
-							|| HasClassToken(attrs.className, u"expandable"_q)) {
+							|| HasClassToken(
+								attrs.className,
+								u"expandable"_q)) {
 							span.data = u"1"_q;
 						}
 						span.emitsEntity = true;
 					} else if (tag.name == u"a"_q) {
 						const auto trimmedHref = attrs.href.trimmed();
-						if (!trimmedHref.isEmpty()) {
+						if (!trimmedHref.isEmpty()
+							&& IsSafeFallbackHref(trimmedHref)) {
 							span.type = EntityType::CustomUrl;
 							span.data = trimmedHref;
 							span.emitsEntity = true;
@@ -1083,30 +1138,43 @@ TextWithEntities decodeFromTranslation(
 
 	auto merged = std::vector<DecodedSpan>();
 	merged.reserve(decodedSpans.size());
+	auto lastBySource = std::vector<int>(
+		size_t(encoded.sourceEntities.size()),
+		-1);
+	auto lastByInstance = std::vector<int>(size_t(nextInstanceId), -1);
 	for (const auto &span : decodedSpans) {
+		const auto prevIdx = ((span.sourceId >= 0)
+				&& (span.sourceId < int(lastBySource.size())))
+			? lastBySource[span.sourceId]
+			: ((span.instanceId >= 0)
+					&& (span.instanceId < int(lastByInstance.size())))
+			? lastByInstance[span.instanceId]
+			: -1;
 		auto didMerge = false;
-		for (auto it = merged.rbegin(); it != merged.rend(); ++it) {
-			const auto sameIdentity = (span.sourceId >= 0
-				&& it->sourceId == span.sourceId)
-				|| (span.instanceId >= 0
-					&& it->instanceId == span.instanceId);
-			if (!sameIdentity
-				|| it->type != span.type
-				|| it->data != span.data) {
-				continue;
-			}
-			const auto prevEnd = it->offset + it->length;
-			if (prevEnd >= span.offset) {
+		if (prevIdx >= 0) {
+			auto &prev = merged[prevIdx];
+			const auto prevEnd = prev.offset + prev.length;
+			if ((prev.type == span.type)
+				&& (prev.data == span.data)
+				&& (prevEnd >= span.offset)) {
 				const auto newEnd = std::max(
 					prevEnd,
 					span.offset + span.length);
-				it->length = newEnd - it->offset;
+				prev.length = newEnd - prev.offset;
 				didMerge = true;
-				break;
 			}
 		}
 		if (!didMerge) {
+			const auto idx = int(merged.size());
 			merged.push_back(span);
+			if ((span.sourceId >= 0)
+				&& (span.sourceId < int(lastBySource.size()))) {
+				lastBySource[span.sourceId] = idx;
+			}
+			if ((span.instanceId >= 0)
+				&& (span.instanceId < int(lastByInstance.size()))) {
+				lastByInstance[span.instanceId] = idx;
+			}
 		}
 	}
 
@@ -1132,172 +1200,6 @@ TextWithEntities decodeFromTranslation(
 	}
 	TextUtilities::Trim(result);
 	NormalizeEntities(result);
-	return result;
-}
-
-std::vector<TextWithEntities> splitPreservingEntities(
-		const TextWithEntities &text,
-		int maxChunkLength) {
-	const auto totalLen = int(text.text.size());
-	if (maxChunkLength <= 0 || totalLen <= maxChunkLength) {
-		return { text };
-	}
-
-	struct EntityRange {
-		int start = 0;
-		int end = 0;
-	};
-	auto ranges = std::vector<EntityRange>();
-	ranges.reserve(size_t(text.entities.size()));
-	for (const auto &entity : text.entities) {
-		const auto rawStart = int64(entity.offset());
-		const auto rawEnd = rawStart + int64(entity.length());
-		const auto start = int(std::clamp(rawStart, int64(0), int64(totalLen)));
-		const auto end = int(std::clamp(rawEnd, int64(start), int64(totalLen)));
-		if (end > start) {
-			ranges.push_back(EntityRange{ .start = start, .end = end });
-		}
-	}
-
-	const auto isInsideEntity = [&](int index) {
-		for (const auto &range : ranges) {
-			if (range.start <= index && index < range.end) {
-				return true;
-			}
-		}
-		return false;
-	};
-
-	const auto makeSlice = [&](int from, int till) {
-		auto chunk = TextWithEntities{
-			.text = text.text.mid(from, till - from),
-		};
-		for (const auto &entity : text.entities) {
-			const auto rawStart = int64(entity.offset());
-			const auto rawEnd = rawStart + int64(entity.length());
-			const auto start = int(std::clamp(rawStart, int64(from), int64(till)));
-			const auto end = int(std::clamp(rawEnd, int64(start), int64(till)));
-			if (end > start) {
-				chunk.entities.push_back(EntityInText(
-					entity.type(),
-					start - from,
-					end - start,
-					entity.data()));
-			}
-		}
-		SortEntities(chunk.entities);
-		return chunk;
-	};
-
-	auto result = std::vector<TextWithEntities>();
-	auto pos = 0;
-	while (pos < totalLen) {
-		if (totalLen - pos <= maxChunkLength) {
-			result.push_back(makeSlice(pos, totalLen));
-			break;
-		}
-
-		const auto limit = pos + maxChunkLength;
-		const auto searchEnd = std::min(limit, totalLen - 2);
-		auto splitPos = -1;
-		auto consumeSeparator = false;
-
-		for (auto i = searchEnd; i > pos; --i) {
-			if (text.text[i] == QChar('\n') && !isInsideEntity(i)) {
-				splitPos = i;
-				consumeSeparator = true;
-				break;
-			}
-		}
-		if (splitPos < 0) {
-			for (auto i = searchEnd; i > pos; --i) {
-				const auto ch = text.text[i];
-				if ((ch == QChar(' ') || ch == QChar('\t'))
-					&& !isInsideEntity(i)) {
-					splitPos = i;
-					consumeSeparator = true;
-					break;
-				}
-			}
-		}
-		if (splitPos < 0) {
-			for (auto i = searchEnd; i > pos; --i) {
-				if (text.text[i] == QChar('\n')) {
-					splitPos = i;
-					consumeSeparator = true;
-					break;
-				}
-			}
-		}
-		if (splitPos < 0) {
-			for (auto i = searchEnd; i > pos; --i) {
-				const auto ch = text.text[i];
-				if (ch == QChar(' ') || ch == QChar('\t')) {
-					splitPos = i;
-					consumeSeparator = true;
-					break;
-				}
-			}
-		}
-		if (splitPos < 0) {
-			splitPos = limit;
-			if (splitPos > pos + 1 && text.text[splitPos].isLowSurrogate()) {
-				--splitPos;
-			}
-			consumeSeparator = false;
-		}
-
-		result.push_back(makeSlice(pos, splitPos));
-		pos = consumeSeparator ? (splitPos + 1) : splitPos;
-	}
-	return result;
-}
-
-TextWithEntities joinPreservingEntities(
-		const std::vector<TextWithEntities> &parts,
-		const QString &separator) {
-	if (parts.empty()) {
-		return {};
-	}
-	if (parts.size() == 1) {
-		return parts.front();
-	}
-
-	auto totalTextLen = qsizetype(0);
-	auto totalEntities = size_t(0);
-	for (const auto &part : parts) {
-		totalTextLen += part.text.size();
-		totalEntities += part.entities.size();
-	}
-	totalTextLen += separator.size() * qsizetype(parts.size() - 1);
-
-	auto result = TextWithEntities();
-	result.text.reserve(totalTextLen);
-	result.entities.reserve(qsizetype(totalEntities));
-
-	for (auto i = size_t(0); i < parts.size(); ++i) {
-		if (i > 0 && !separator.isEmpty()) {
-			result.text.append(separator);
-		}
-		const auto baseOffset = int(result.text.size());
-		const auto partLen = int64(parts[i].text.size());
-		result.text.append(parts[i].text);
-		for (const auto &entity : parts[i].entities) {
-			const auto rawStart = int64(entity.offset());
-			const auto rawEnd = rawStart + int64(entity.length());
-			const auto start = int(std::clamp(rawStart, int64(0), partLen));
-			const auto end = int(std::clamp(rawEnd, int64(start), partLen));
-			if (end > start) {
-				result.entities.push_back(EntityInText(
-					entity.type(),
-					baseOffset + start,
-					end - start,
-					entity.data()));
-			}
-		}
-	}
-
-	SortEntities(result.entities);
 	return result;
 }
 

@@ -33,6 +33,7 @@
 #include "core/mime_type.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
+#include "data/data_document.h"
 #include "data/data_forum_topic.h"
 #include "data/data_search_controller.h"
 #include "data/data_session.h"
@@ -117,6 +118,7 @@ void DeleteMyMessagesAfterConfirm(
 	{
 		if (index >= int(collected->size())) {
 			DEBUG_LOG(("Deleted all %1 my messages in this chat").arg(collected->size()));
+			[[maybe_unused]] const auto cleanup = base::take(*removeNext);
 			return;
 		}
 
@@ -138,7 +140,7 @@ void DeleteMyMessagesAfterConfirm(
 			const auto deleted = index + ids.size();
 			DEBUG_LOG(("Deleted batch %1, total deleted %2/%3").arg(batch).arg(deleted).arg(collected->size()));
 			const auto delay = crl::time(500 + base::RandomValue<int>() % 500);
-			base::call_delayed(delay, [=] { (*removeNext)(deleted); });
+			base::call_delayed(delay, session, [=] { (*removeNext)(deleted); });
 		};
 		const auto fail = [=](const MTP::Error &error)
 		{
@@ -152,7 +154,7 @@ void DeleteMyMessagesAfterConfirm(
 					? type.mid(underscore + 1).toInt()
 					: 0;
 				const auto delay = crl::time(std::max(seconds, 1) * 1000);
-				base::call_delayed(delay, [=] { (*removeNext)(index); });
+				base::call_delayed(delay, session, [=] { (*removeNext)(index); });
 				return;
 			}
 
@@ -161,11 +163,12 @@ void DeleteMyMessagesAfterConfirm(
 				|| type == u"MESSAGE_ID_INVALID"_q) {
 				DEBUG_LOG(("Skipping batch %1 (%2 ids)").arg(batch).arg(ids.size()));
 				const auto delay = crl::time(500 + base::RandomValue<int>() % 500);
-				base::call_delayed(delay, [=] { (*removeNext)(index + ids.size()); });
+				base::call_delayed(delay, session, [=] { (*removeNext)(index + ids.size()); });
 				return;
 			}
 
 			DEBUG_LOG(("Stopping deletion, unrecoverable error: %1").arg(type));
+			*removeNext = nullptr;
 		};
 
 		if (const auto channel = peer->asChannel()) {
@@ -237,14 +240,22 @@ void DeleteMyMessagesAfterConfirm(
 					++batchCount;
 				}
 				DEBUG_LOG(("Batch found %1 my messages, total %2").arg(batchCount).arg(collected->size()));
-				if (!reachedCutoff && parsed.messageIds.size() == 100 && minId > MsgId(1)) {
-					(*requestNext)(minId - MsgId(1));
+				if (!reachedCutoff
+					&& parsed.messageIds.size() == 100
+					&& minId > MsgId(1)
+					&& (!from || minId < from)) {
+					(*requestNext)(minId);
 				} else {
 					DEBUG_LOG(("Found %1 my messages in this chat (SEARCH)").arg(collected->size()));
+					*requestNext = nullptr;
 					(*removeNext)(0);
 				}
 			})
-			.fail([=](const MTP::Error &error) { DEBUG_LOG(("History fetch failed: %1").arg(error.type())); })
+			.fail([=](const MTP::Error &error) {
+				DEBUG_LOG(("History fetch failed: %1").arg(error.type()));
+				*requestNext = nullptr;
+				*removeNext = nullptr;
+			})
 			.send();
 	};
 
@@ -375,9 +386,9 @@ void OpenQuickAdminRestrictBox(
 	if (canonicalDir.isEmpty()) {
 		return false;
 	}
-	const auto prefix = canonicalDir.endsWith('/')
+	const auto prefix = canonicalDir.endsWith(u'/')
 		? canonicalDir
-		: (canonicalDir + '/');
+		: (canonicalDir + u'/');
 #ifdef Q_OS_WIN
 	constexpr auto kCase = Qt::CaseInsensitive;
 #else // Q_OS_WIN
@@ -386,19 +397,19 @@ void OpenQuickAdminRestrictBox(
 	return canonicalFile.startsWith(prefix, kCase);
 }
 
-[[nodiscard]] bool IsSafeDownloadedFile(
+[[nodiscard]] std::optional<QString> SafeDownloadedFilePath(
 		not_null<Main::Session*> session,
 		const QString &path) {
 	if (path.isEmpty()) {
-		return false;
+		return std::nullopt;
 	}
 	const auto info = QFileInfo(path);
 	if (!info.exists() || !info.isFile() || info.isSymLink()) {
-		return false;
+		return std::nullopt;
 	}
 	const auto canonicalFile = info.canonicalFilePath();
 	if (canonicalFile.isEmpty()) {
-		return false;
+		return std::nullopt;
 	}
 	if (IsPathInsideDirectory(
 			canonicalFile,
@@ -406,13 +417,15 @@ void OpenQuickAdminRestrictBox(
 		|| IsPathInsideDirectory(
 			canonicalFile,
 			session->local().tempDirectory())) {
-		return true;
+		return canonicalFile;
 	}
 	const auto configured = Core::App().settings().downloadPath();
-	if (!configured.isEmpty() && configured != FileDialog::Tmp()) {
-		return IsPathInsideDirectory(canonicalFile, configured);
+	if (!configured.isEmpty()
+		&& configured != FileDialog::Tmp()
+		&& IsPathInsideDirectory(canonicalFile, configured)) {
+		return canonicalFile;
 	}
-	return false;
+	return std::nullopt;
 }
 
 }
@@ -683,6 +696,9 @@ void AddQuickAdminAction(
 	addCallback(
 		tr::ayu_QuickAdminActions(tr::now),
 		[=] {
+			if (sessionController->showFrozenError()) {
+				return;
+			}
 			channel->session().api().request(MTPchannels_GetParticipant(
 				channel->inputChannel(),
 				user->input()
@@ -691,11 +707,13 @@ void AddQuickAdminAction(
 				result.match([&](
 						const MTPDchannels_channelParticipant &data) {
 					channel->owner().processUsers(data.vusers());
+					channel->owner().processChats(data.vchats());
 					const auto participant = Api::ChatParticipant(
 						data.vparticipant(),
 						channel);
 					const auto hasAdminRights = participant.isCreatorOrAdmin();
-					const auto canEdit = !participant.isCreator()
+					const auto canEdit = channel->canBanMembers()
+						&& !participant.isCreator()
 						&& (!hasAdminRights || participant.canBeEdited());
 					const auto by = participant.by()
 						? channel->owner().userLoaded(participant.by())
@@ -719,7 +737,7 @@ void AddQuickAdminAction(
 						channel,
 						user,
 						false,
-						true,
+						channel->canBanMembers(),
 						ChatRestrictionsInfo(),
 						QString(),
 						nullptr,
@@ -1246,8 +1264,6 @@ void AddSetReminderAction(
 	if (!needToShowItem(settings.showReminderInContextMenu())
 		|| !item
 		|| !item->isRegular()
-		|| item->isLocal()
-		|| item->isService()
 		|| !item->allowsForward()) {
 		return;
 	}
@@ -1287,10 +1303,16 @@ void AddSetReminderAction(
 				}
 				auto action = Api::SendAction(selfHistory, options);
 				action.clearDraft = false;
+				action.generateLocal = false;
 				session->api().forwardMessages(
 					std::move(draft),
 					action,
-					[] {});
+					crl::guard(controller, [=] {
+						controller->showToast(tr::lng_reminder_scheduled_in(
+							tr::now,
+							lt_link,
+							tr::lng_saved_messages(tr::now)));
+					}));
 			};
 			controller->show(HistoryView::PrepareScheduleBox(
 				controller,
@@ -1325,7 +1347,18 @@ void AddDeleteDownloadedAction(
 		if (!document || !seen.emplace(document->id).second) {
 			continue;
 		}
-		if (IsSafeDownloadedFile(session, document->filepath(true))) {
+		const auto path = document->filepath(true);
+		if (path.isEmpty()) {
+			continue;
+		}
+		const auto &loc = document->location(false);
+		const auto enabled = loc.accessEnable();
+		const auto disableGuard = gsl::finally([&] {
+			if (enabled) {
+				loc.accessDisable();
+			}
+		});
+		if (SafeDownloadedFilePath(session, path)) {
 			targets.push_back({ fullId, document->id });
 		}
 	}
@@ -1338,12 +1371,12 @@ void AddDeleteDownloadedAction(
 			auto deletedAny = false;
 			for (const auto &target : targets) {
 				const auto document = owner->document(target.documentId);
-				const auto path = document->filepath(true);
-				if (!IsSafeDownloadedFile(session, path)) {
-					continue;
-				}
 				auto removed = false;
 				{
+					const auto path = document->filepath(true);
+					if (path.isEmpty()) {
+						continue;
+					}
 					const auto &loc = document->location(false);
 					const auto enabled = loc.accessEnable();
 					const auto disableGuard = gsl::finally([&] {
@@ -1351,12 +1384,16 @@ void AddDeleteDownloadedAction(
 							loc.accessDisable();
 						}
 					});
-					removed = QFile::remove(path);
+					if (const auto safePath = SafeDownloadedFilePath(
+							session,
+							path)) {
+						removed = QFile::remove(*safePath);
+					}
 				}
 				if (removed) {
 					deletedAny = true;
 					session->local().removeFileLocation(document->mediaKey());
-					[[maybe_unused]] const auto refreshed
+					[[maybe_unused]] const auto &refreshed
 						= document->location(true);
 					owner->requestDocumentViewRepaint(document);
 					if (const auto current = owner->message(target.itemId)) {

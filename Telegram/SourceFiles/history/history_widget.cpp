@@ -5749,16 +5749,28 @@ void HistoryWidget::setupSendMenu(
 		[=] {
 			auto result = sendButtonMenuDetails();
 			result.translateDraft = (button == _send.get())
+				&& _history
 				&& fieldHasSendText();
 			return result;
 		},
 		[=](Action value, Details details) {
 			if (value.type == ActionType::TranslateDraft) {
+				if (!_history) {
+					return;
+				}
+				const auto targetHistory = _history;
+				auto draft = prepareTextForEditMsg();
+				const auto originalText = draft.text;
 				Ayu::Translator::ShowTranslateDraftBox(
 					controller()->uiShow(),
 					&session(),
-					prepareTextForEditMsg(),
+					std::move(draft),
 					crl::guard(this, [=](TextWithEntities result) {
+						if ((_history != targetHistory)
+							|| _field->isHidden()
+							|| (prepareTextForEditMsg().text != originalText)) {
+							return;
+						}
 						setFieldText({
 							result.text,
 							TextUtilities::ConvertEntitiesToTextTags(

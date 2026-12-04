@@ -56,6 +56,8 @@ void LinkPreviewRulesBox::prepare() {
 		st::markdownLinkFieldPadding);
 	_editor->setMaxLength(kMaxRulesLength);
 	_editor->setSubmitSettings(Ui::InputField::SubmitSettings::None);
+	_editor->setInputMethodHints(
+		Qt::ImhNoAutoUppercase | Qt::ImhNoPredictiveText);
 
 	_error = content->add(
 		object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(

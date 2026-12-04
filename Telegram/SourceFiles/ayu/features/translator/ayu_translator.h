@@ -6,20 +6,18 @@
 // Copyright @Radolyn, 2026
 #pragma once
 
-#include "ayu/ayu_settings.h"
 #include "ayu/features/translator/implementations/base.h"
+#include "ayu/ayu_settings.h"
 #include "mtproto/sender.h"
 
+#include <QtCore/QString>
 #include <functional>
 #include <list>
 #include <unordered_map>
-#include <QtCore/QString>
-
-class QNetworkReply;
 
 namespace Main {
 class Session;
-}
+} // namespace Main
 
 namespace Ayu::Translator {
 

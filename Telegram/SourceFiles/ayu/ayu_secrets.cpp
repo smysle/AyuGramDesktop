@@ -8,7 +8,7 @@
 
 #include "ayu/libs/json.hpp"
 #include "ayu/libs/json_ext.hpp"
-#include "core/application.h"
+#include "settings.h"
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -38,7 +38,12 @@ bool secretsLoaded = false;
 void load() {
 	secretsLoaded = true;
 	QFile file(getSecretsPath());
+	if (!file.exists()) {
+		store = SecretStore{};
+		return;
+	}
 	if (!file.open(QIODevice::ReadOnly)) {
+		LOG(("AyuSecrets: failed to open secrets file"));
 		return;
 	}
 	try {
@@ -48,8 +53,10 @@ void load() {
 		if (!parsed.is_object()) {
 			return;
 		}
-		store.llmApiKeys = parsed.value("llmApiKeys", QString());
-		store.deepLApiKey = parsed.value("deepLApiKey", QString());
+		SecretStore loaded;
+		loaded.llmApiKeys = parsed.value("llmApiKeys", QString()).trimmed();
+		loaded.deepLApiKey = parsed.value("deepLApiKey", QString()).trimmed();
+		store = std::move(loaded);
 	} catch (...) {
 		LOG(("AyuSecrets: failed to parse secrets file"));
 	}
@@ -75,22 +82,21 @@ void save() {
 		file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 		const auto written = file.write(payload.data(), qint64(payload.size()));
 		if (written == qint64(payload.size()) && file.commit()) {
-			QFile::setPermissions(
-				path,
-				QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+			if (!QFile::setPermissions(
+					path,
+					QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+				LOG(("AyuSecrets: failed to restrict secrets file permissions"));
+			}
 			return;
 		}
+		file.cancelWriting();
 	}
 	LOG(("AyuSecrets: failed to save secrets file"));
 }
 
 void finish() {
-	secretsLoaded = false;
-}
-
-void clear() {
 	store = SecretStore{};
-	save();
+	secretsLoaded = false;
 }
 
 QString llmApiKeys() {

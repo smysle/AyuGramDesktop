@@ -29,6 +29,7 @@
 #include <QApplication>
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 using json = nlohmann::json;
 
@@ -36,6 +37,7 @@ namespace {
 
 constexpr auto kSaveSettingsDelay = crl::time(500);
 constexpr auto kExportSchemaVersion = 1;
+constexpr auto kMaxImportSettingsBytes = qsizetype(5 * 1024 * 1024);
 
 bool settingsDirty = false;
 bool settingsLoaded = false;
@@ -49,7 +51,7 @@ void stripForbiddenSecretKeys(json &object) {
 	if (!object.is_object()) {
 		return;
 	}
-	static const std::array kForbidden = {
+	constexpr auto kForbidden = std::array{
 		"llmApiKeys",
 		"deepLApiKey",
 		"deepLFreeApiKey",
@@ -64,12 +66,37 @@ void stripForbiddenSecretKeys(json &object) {
 	for (const auto *key : kForbidden) {
 		object.erase(key);
 	}
+	for (auto &[key, value] : object.items()) {
+		if (value.is_object()) {
+			stripForbiddenSecretKeys(value);
+		}
+	}
 }
 
 void repaintApp() {
 	for (QWidget *widget : QApplication::allWidgets()) {
 		widget->update();
 	}
+}
+
+void applyRuntimeSideEffects(
+		const AyuSettings &settings,
+		bool badgeChanged) {
+	AyuWorker::scheduleCheck();
+	FiltersCacheController::invalidateFilteredMessages();
+	FiltersCacheController::fireUpdate();
+	AyuFeatures::StreamerMode::apply(settings.streamerMode());
+	Ayu::Translator::TranslateManager::resetCache();
+	AyuUiSettings::setMonoFont(settings.monoFont());
+	AyuUiSettings::setWideMultiplier(settings.wideMultiplier());
+	AyuUiSettings::setMaterialSwitches(settings.materialSwitches());
+	AyuUiSettings::setAvatarCorners(settings.avatarCorners());
+	if (badgeChanged && Core::IsAppLaunched()) {
+		Core::App().refreshApplicationIcon();
+		Core::App().tray().updateIconCounters();
+		Core::App().domain().notifyUnreadBadgeChanged();
+	}
+	repaintApp();
 }
 
 rpl::lifetime lifetime; // idk reactivity dies when placed in `GhostModeAccountSettings` as field
@@ -574,27 +601,32 @@ void AyuSettings::applyFrom(const AyuSettings &other) {
 	_linkPreviewRules = other._linkPreviewRules;
 	_useGlobalGhostMode = other._useGlobalGhostMode.current();
 
-	for (auto it = _ghostAccounts.begin(); it != _ghostAccounts.end();) {
-		if (!other._ghostAccounts.contains(it->first)) {
-			it = _ghostAccounts.erase(it);
+	const auto defaultGhost = json(GhostModeAccountSettings());
+	for (auto &[accountId, dstPtr] : _ghostAccounts) {
+		auto &dst = *dstPtr;
+		dst._launchGhostOverrideApplied = false;
+		dst._launchGhostPersisted = {};
+		const auto it = other._ghostAccounts.find(accountId);
+		if (it != other._ghostAccounts.end()) {
+			from_json(json(*it->second), dst);
 		} else {
-			++it;
+			from_json(defaultGhost, dst);
+		}
+		if (cGhost()) {
+			dst.applyLaunchGhostOverride();
 		}
 	}
 	for (const auto &[accountId, src] : other._ghostAccounts) {
-		auto it = _ghostAccounts.find(accountId);
-		if (it == _ghostAccounts.end()) {
-			it = _ghostAccounts.emplace(
-				accountId,
-				std::make_unique<GhostModeAccountSettings>()).first;
+		if (_ghostAccounts.contains(accountId)) {
+			continue;
 		}
-		auto &dst = *it->second;
-		dst._launchGhostOverrideApplied = false;
-		dst._launchGhostPersisted = {};
+		auto account = std::make_unique<GhostModeAccountSettings>();
+		auto &dst = *account;
 		from_json(json(*src), dst);
 		if (cGhost()) {
 			dst.applyLaunchGhostOverride();
 		}
+		_ghostAccounts.emplace(accountId, std::move(account));
 	}
 
 	from_json(json(other._messageShotSettings), _messageShotSettings);
@@ -719,18 +751,12 @@ void AyuSettings::finish() {
 
 void AyuSettings::reset() {
 	auto &settings = getInstance();
-	settings.applyFrom(AyuSettings());
+	AyuSettings defaults;
+	const auto badgeChanged = (settings.hideNotificationBadge()
+		!= defaults.hideNotificationBadge());
+	settings.applyFrom(defaults);
 	save();
-	AyuWorker::scheduleCheck();
-	FiltersCacheController::invalidateFilteredMessages();
-	FiltersCacheController::fireUpdate();
-	AyuFeatures::StreamerMode::apply(settings.streamerMode());
-	Ayu::Translator::TranslateManager::resetCache();
-	AyuUiSettings::setMonoFont(settings.monoFont());
-	AyuUiSettings::setWideMultiplier(settings.wideMultiplier());
-	AyuUiSettings::setMaterialSwitches(settings.materialSwitches());
-	AyuUiSettings::setAvatarCorners(settings.avatarCorners());
-	repaintApp();
+	applyRuntimeSideEffects(settings, badgeChanged);
 }
 
 QByteArray AyuSettings::exportDiffJson() {
@@ -761,12 +787,14 @@ QByteArray AyuSettings::exportDiffJson() {
 		{"schemaVersion", kExportSchemaVersion},
 		{"settings", std::move(diff)},
 	};
-	const auto dumped = envelope.dump(4);
-	return QByteArray(dumped.data(), int(dumped.size()));
+	return QByteArray::fromStdString(envelope.dump(4));
 }
 
 ImportSettingsResult AyuSettings::importJson(const QByteArray &data) {
 	ensureLoaded();
+	if (data.size() > kMaxImportSettingsBytes) {
+		return { false, false, u"File exceeds 5 MiB limit"_q };
+	}
 	try {
 		const auto root = json::parse(data.begin(), data.end());
 		if (!root.is_object()) {
@@ -797,28 +825,22 @@ ImportSettingsResult AyuSettings::importJson(const QByteArray &data) {
 
 		AyuSettings imported;
 		from_json(payload, imported);
-		imported.validate();
+		imported.validateValues();
 
 		auto &current = getInstance();
+		const auto badgeChanged = (current.hideNotificationBadge()
+			!= imported.hideNotificationBadge());
 		const auto restartRequired =
 			(current.disableStories() != imported.disableStories())
 			|| (current.filterZalgo() != imported.filterZalgo())
 			|| (current.avatarCorners() != imported.avatarCorners())
 			|| (current.messageBubbleRadius() != imported.messageBubbleRadius())
-			|| (current.wideMultiplier() != imported.wideMultiplier());
+			|| (current.wideMultiplier() != imported.wideMultiplier())
+			|| (current.monoFont() != imported.monoFont());
 
 		current.applyFrom(imported);
 		save();
-		AyuWorker::scheduleCheck();
-		FiltersCacheController::invalidateFilteredMessages();
-		FiltersCacheController::fireUpdate();
-		AyuFeatures::StreamerMode::apply(current.streamerMode());
-		Ayu::Translator::TranslateManager::resetCache();
-		AyuUiSettings::setMonoFont(current.monoFont());
-		AyuUiSettings::setWideMultiplier(current.wideMultiplier());
-		AyuUiSettings::setMaterialSwitches(current.materialSwitches());
-		AyuUiSettings::setAvatarCorners(current.avatarCorners());
-		repaintApp();
+		applyRuntimeSideEffects(current, badgeChanged);
 
 		return { true, restartRequired, QString() };
 	} catch (const std::exception &ex) {
@@ -880,12 +902,13 @@ void AyuSettings::removeShadowBan(int64 id) {
 	}
 }
 
-void AyuSettings::validate() {
+bool AyuSettings::validateValues() {
 	AyuSettings defaults;
 	auto modified = false;
 
 	auto validateRange = [&](auto &var, auto min, auto max, const auto &defaultVar) {
-		if (var.current() < min || var.current() > max) {
+		const auto val = var.current();
+		if (!(val >= min && val <= max)) {
 			var = defaultVar.current();
 			modified = true;
 		}
@@ -943,7 +966,11 @@ void AyuSettings::validate() {
 		modified = true;
 	}
 
-	if (modified) {
+	return modified;
+}
+
+void AyuSettings::validate() {
+	if (validateValues()) {
 		saveDelayed();
 	}
 }
@@ -1545,6 +1572,7 @@ void AyuSettings::setLlmSystemPrompt(const QString &val) {
 }
 
 void AyuSettings::setLlmTemperature(double val) {
+	if (!std::isfinite(val)) return;
 	const auto clamped = std::clamp(val, 0.0, 2.0);
 	if (_llmTemperature.current() == clamped) return;
 	_llmTemperature = clamped;
@@ -1611,9 +1639,12 @@ void AyuSettings::setStripUrlTrackingParams(bool val) {
 }
 
 void AyuSettings::setLinkPreviewRules(std::vector<LinkPreviewRule> rules) {
+	for (auto &rule : rules) {
+		rule.match = rule.match.trimmed();
+		rule.replacement = rule.replacement.trimmed();
+	}
 	std::erase_if(rules, [](const LinkPreviewRule &rule) {
-		return rule.match.trimmed().isEmpty()
-			|| rule.replacement.trimmed().isEmpty();
+		return rule.match.isEmpty() || rule.replacement.isEmpty();
 	});
 	if (_linkPreviewRules == rules) return;
 	_linkPreviewRules = std::move(rules);
@@ -1842,10 +1873,10 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._keepOriginalAfterTranslation = j.value("keepOriginalAfterTranslation", defaults._keepOriginalAfterTranslation.current());
 	s._deepLMode = j.value("deepLMode", defaults._deepLMode.current());
 	s._deepLFormality = j.value("deepLFormality", defaults._deepLFormality.current());
-	s._deepLxCustomApi = j.value("deepLxCustomApi", defaults._deepLxCustomApi.current());
+	s._deepLxCustomApi = j.value("deepLxCustomApi", defaults._deepLxCustomApi.current()).trimmed();
 	s._llmApiFormat = j.value("llmApiFormat", defaults._llmApiFormat.current());
-	s._llmApiUrl = j.value("llmApiUrl", defaults._llmApiUrl.current());
-	s._llmModel = j.value("llmModel", defaults._llmModel.current());
+	s._llmApiUrl = j.value("llmApiUrl", defaults._llmApiUrl.current()).trimmed();
+	s._llmModel = j.value("llmModel", defaults._llmModel.current()).trimmed();
 	s._llmSystemPrompt = j.value("llmSystemPrompt", defaults._llmSystemPrompt.current());
 	s._llmTemperature = j.value("llmTemperature", defaults._llmTemperature.current());
 	s._llmUseContext = j.value("llmUseContext", defaults._llmUseContext.current());

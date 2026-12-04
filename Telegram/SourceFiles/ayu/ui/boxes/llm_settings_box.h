@@ -38,7 +38,7 @@ private:
 	void setupContent();
 	void setupLlmSection(not_null<Ui::VerticalLayout*> container);
 	void setupDeepLSection(not_null<Ui::VerticalLayout*> container);
-	void showStatus(const QString &text, bool toast);
+	void showStatus(const QString &text);
 	void fetchModels();
 	void testConnection();
 	void save();

@@ -22,7 +22,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/ayu_settings.h"
 #include "ayu/features/translator/ayu_translate_provider.h"
 
-
 namespace {
 
 base::options::option<QString> OptionTranslateUrlTemplate({

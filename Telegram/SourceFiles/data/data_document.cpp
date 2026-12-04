@@ -124,7 +124,10 @@ void UpdateStickerSetIdentifier(
 [[nodiscard]] bool IsDangerousAutoDownloadExtension(const QString &name) {
 	auto clean = name.trimmed();
 	while (!clean.isEmpty()
-		&& (clean.back().isSpace() || clean.back() == '.')) {
+		&& (clean.back().isSpace()
+			|| clean.back() == u'.'
+			|| clean.back() <= QChar(0x1F)
+			|| IsBidiControl(clean.back()))) {
 		clean.chop(1);
 	}
 	if (clean.isEmpty()) {

@@ -49,7 +49,8 @@ void applyAppProxy(QNetworkAccessManager &nam) {
 			if ((proxy.type == MTP::ProxyData::Type::Socks5
 				|| proxy.type == MTP::ProxyData::Type::Http)
 				&& proxy.valid()) {
-				target = MTP::ToNetworkProxy(MTP::ToDirectIpProxy(proxy));
+				target = MTP::ToNetworkProxy(
+					MTP::ToDirectIpProxy(proxy));
 			}
 		} else if (proxySettings.isSystem()) {
 			target = QNetworkProxy(QNetworkProxy::DefaultProxy);
@@ -270,17 +271,27 @@ void MultiThreadTranslator::startTranslation(const StartTranslationArgs &args) {
 		}
 		if (state->finished) return;
 
-		const auto attemptCompleted = std::make_shared<bool>(false);
+		struct AttemptState {
+			bool completed = false;
+			bool starting = true;
+		};
+		const auto attempt = std::make_shared<AttemptState>();
 
 		MultiThreadArgs singleArgs;
 		singleArgs.parsedData.text = state->inputs[i];
 		singleArgs.parsedData.contextMessages = state->contextMessages;
 		singleArgs.parsedData.fromLang = state->from;
 		singleArgs.parsedData.toLang = state->to;
-		singleArgs.onSuccess = [state, attemptCompleted, i, finishSuccess](const TextWithEntities &translated) mutable
-		{
-			if (state->finished || *attemptCompleted) return;
-			*attemptCompleted = true;
+		singleArgs.onSuccess = [
+			state,
+			attempt,
+			i,
+			finishSuccess
+		](const TextWithEntities &translated) mutable {
+			if (state->finished || attempt->completed) {
+				return;
+			}
+			attempt->completed = true;
 			state->results[i] = translated;
 			state->replies[i] = nullptr;
 			state->inProgress--;
@@ -292,12 +303,23 @@ void MultiThreadTranslator::startTranslation(const StartTranslationArgs &args) {
 				state->pump();
 			}
 		};
-		singleArgs.onFail = [state, attemptCompleted, i, finishFail, maxRetries, baseWaitTime]() mutable
-		{
-			if (state->finished || *attemptCompleted) return;
-			*attemptCompleted = true;
-
+		singleArgs.onFail = [
+			state,
+			attempt,
+			i,
+			finishFail,
+			maxRetries,
+			baseWaitTime
+		]() mutable {
+			if (state->finished || attempt->completed) {
+				return;
+			}
+			attempt->completed = true;
 			state->replies[i] = nullptr;
+			if (attempt->starting) {
+				finishFail();
+				return;
+			}
 			state->retryCount[i]++;
 
 			if (state->retryCount[i] >= maxRetries) {
@@ -305,30 +327,35 @@ void MultiThreadTranslator::startTranslation(const StartTranslationArgs &args) {
 				return;
 			}
 
-			const int delayMs = static_cast<int>(baseWaitTime * std::pow(2.0, state->retryCount[i] - 1));
+			const auto delayMs = static_cast<int>(
+				baseWaitTime * std::pow(2.0, state->retryCount[i] - 1));
 
 			auto timer = new QTimer(state->self);
 			state->retryTimers[i] = timer;
 			timer->setSingleShot(true);
 
-			QObject::connect(timer,
-							 &QTimer::timeout,
-							 [state, i, timer]() mutable
-							 {
-								 timer->deleteLater();
-								 state->retryTimers[i] = nullptr;
-								 if (state->finished) return;
-								 state->tryTranslateIndex(i);
-							 });
+			QObject::connect(
+				timer,
+				&QTimer::timeout,
+				timer,
+				[state, i, timer]() mutable {
+					timer->deleteLater();
+					state->retryTimers[i] = nullptr;
+					if (state->finished) {
+						return;
+					}
+					state->tryTranslateIndex(i);
+				});
 
 			timer->start(delayMs);
 		};
 
 		const auto reply = state->self->startSingleTranslation(singleArgs);
-		if (!*attemptCompleted) {
+		attempt->starting = false;
+		if (!attempt->completed) {
 			state->replies[i] = reply;
 			if (!reply && !state->finished) {
-				singleArgs.onFail();
+				finishFail();
 			}
 		}
 	};

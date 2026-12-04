@@ -781,6 +781,7 @@ public:
 private:
 	AyuSettings();
 	void applyFrom(const AyuSettings &other);
+	bool validateValues();
 
 	[[nodiscard]] uint64 getOverriddenGhostUserId(uint64 userId) const { return _useGlobalGhostMode.current() ? 0 : userId; }
 

@@ -8,6 +8,8 @@
 
 #include "api/api_text_entities.h"
 #include "ayu/features/translator/ayu_translator.h"
+#include "base/flat_map.h"
+#include "base/flat_set.h"
 #include "base/weak_ptr.h"
 #include "boxes/translate_box.h"
 #include "core/application.h"
@@ -57,14 +59,15 @@ public:
 			const LanguageId &to,
 			Fn<void(int, Ui::TranslateProviderResult)> doneOne,
 			Fn<void()> doneAll) override {
-		doneOne = [weak = base::make_weak(this), doneOne = std::move(doneOne)](
+		const auto weak = base::make_weak(this);
+		doneOne = [weak, doneOne = std::move(doneOne)](
 				int index,
 				Ui::TranslateProviderResult result) {
 			if (weak) {
 				doneOne(index, std::move(result));
 			}
 		};
-		doneAll = [weak = base::make_weak(this), doneAll = std::move(doneAll)] {
+		doneAll = [weak, doneAll = std::move(doneAll)] {
 			if (weak) {
 				doneAll();
 			}
@@ -75,6 +78,9 @@ public:
 		}
 		using Flag = MTPmessages_TranslateText::Flag;
 		const auto failAll = [=] {
+			if (!weak) {
+				return;
+			}
 			for (auto i = 0; i != requests.size(); ++i) {
 				doneOne(i, Ui::TranslateProviderResult{
 					.error = Ui::TranslateProviderError::Unknown,
@@ -89,6 +95,9 @@ public:
 		}
 		const auto doneFromResult = [=, session = _session](
 				const MTPmessages_TranslatedText &result) {
+			if (!weak) {
+				return;
+			}
 			const auto &list = result.data().vresult().v;
 			for (auto i = 0; i != requests.size(); ++i) {
 				doneOne(
@@ -109,7 +118,8 @@ public:
 		const auto peer = (firstPeer != PeerId(0))
 			? _session->data().peerLoaded(firstPeer)
 			: nullptr;
-		auto allWithIds = (peer != nullptr);
+		const auto inputPeer = peer ? peer->input() : MTP_inputPeerEmpty();
+		auto allWithIds = (inputPeer.type() != mtpc_inputPeerEmpty);
 		if (allWithIds) {
 			for (const auto &request : requests) {
 				if ((PeerId(request.peerId) != firstPeer)
@@ -131,7 +141,7 @@ public:
 			manager->request(
 				_session,
 				MTP_flags(Flag::f_peer | Flag::f_id),
-				peer->input(),
+				inputPeer,
 				MTP_vector<MTPint>(ids),
 				MTPVector<MTPTextWithEntities>(),
 				MTP_string(to.twoLetterCode()),
@@ -216,6 +226,42 @@ private:
 
 };
 
+struct DraftProviderHolder {
+	std::unique_ptr<Ui::TranslateProvider> provider;
+	bool completed = false;
+};
+
+struct SessionDraftState {
+	base::flat_set<std::shared_ptr<DraftProviderHolder>> active;
+};
+
+[[nodiscard]] auto &SessionDraftStates() {
+	static auto states = base::flat_map<
+		Main::Session*,
+		std::shared_ptr<SessionDraftState>>();
+	return states;
+}
+
+[[nodiscard]] std::shared_ptr<SessionDraftState> EnsureSessionDraftState(
+		not_null<Main::Session*> session) {
+	auto &states = SessionDraftStates();
+	const auto it = states.find(session.get());
+	if (it != states.end()) {
+		return it->second;
+	}
+	auto state = std::make_shared<SessionDraftState>();
+	states.emplace(session.get(), state);
+	session->lifetime().add([raw = session.get(), state] {
+		SessionDraftStates().remove(raw);
+		const auto items = base::take(state->active);
+		for (const auto &holder : items) {
+			holder->completed = true;
+			holder->provider.reset();
+		}
+	});
+	return state;
+}
+
 } // namespace
 
 namespace Ui {
@@ -235,48 +281,74 @@ void ShowTranslateDraftBox(
 		not_null<Main::Session*> session,
 		TextWithEntities draft,
 		Fn<void(TextWithEntities)> apply) {
-	if (!show || !show->valid() || draft.text.trimmed().isEmpty() || !apply) {
+	if (!show
+		|| !show->valid()
+		|| draft.text.trimmed().isEmpty()
+		|| !apply) {
 		return;
 	}
 	const auto weakSession = base::make_weak(session.get());
 	const auto currentTo = Core::App().settings().translateTo();
+	const auto triggered = std::make_shared<bool>(false);
 	show->showBox(Ui::ChooseTranslateToBox(
 		currentTo,
 		[
 			show,
 			weakSession,
+			triggered,
 			draft = std::move(draft),
 			apply = std::move(apply)
 		](LanguageId to) mutable {
+			if (*triggered) {
+				return;
+			}
 			const auto strongSession = weakSession.get();
 			if (!strongSession || !to) {
 				return;
 			}
-			auto provider = std::make_shared<std::unique_ptr<Ui::TranslateProvider>>(
-				Ui::CreateTranslateProvider(strongSession));
-			if (!provider || !*provider) {
+			*triggered = true;
+			auto holder = std::make_shared<DraftProviderHolder>(
+				DraftProviderHolder{
+					.provider = Ui::CreateTranslateProvider(strongSession),
+				});
+			if (!holder->provider) {
 				if (show->valid()) {
-					show->showToast(tr::ayu_TranslateDraftFailed(tr::now));
+					show->showToast(
+						tr::ayu_TranslateDraftFailed(tr::now));
 				}
 				return;
 			}
-			strongSession->lifetime().add([provider] {
-				provider->reset();
-			});
-			(*provider)->request(
+			const auto state = EnsureSessionDraftState(strongSession);
+			state->active.emplace(holder);
+			const auto rawProvider = holder->provider.get();
+			rawProvider->request(
 				Ui::TranslateProviderRequest{
 					.text = std::move(draft),
 				},
 				to,
 				[
 					show,
-					provider,
+					weakSession,
+					state,
+					holder,
 					apply = std::move(apply)
 				](Ui::TranslateProviderResult result) {
-					provider->reset();
-					if (result.error == Ui::TranslateProviderError::None
+					if (holder->completed) {
+						return;
+					}
+					holder->completed = true;
+					crl::on_main([state, holder] {
+						state->active.remove(holder);
+						holder->provider.reset();
+					});
+					if (!weakSession) {
+						return;
+					}
+					const auto ok = (result.error
+							== Ui::TranslateProviderError::None)
 						&& result.text.has_value()
-						&& !result.text->empty()) {
+						&& !result.text->empty();
+					if (ok) {
 						apply(std::move(*result.text));
 					} else if (show->valid()) {
 						show->showToast(

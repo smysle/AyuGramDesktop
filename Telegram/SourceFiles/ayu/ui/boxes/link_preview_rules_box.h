@@ -23,7 +23,7 @@ namespace AyuUi {
 
 class LinkPreviewRulesBox final : public Ui::BoxContent {
 public:
-	LinkPreviewRulesBox(QWidget *parent);
+	explicit LinkPreviewRulesBox(QWidget *parent);
 
 protected:
 	void prepare() override;

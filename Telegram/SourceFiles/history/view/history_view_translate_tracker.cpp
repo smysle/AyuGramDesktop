@@ -88,10 +88,17 @@ void TranslateTracker::setup() {
 	AyuSettings::getInstance().keepOriginalAfterTranslationChanges(
 	) | rpl::on_next([=](bool) {
 		const auto refresh = [&](not_null<History*> history) {
+			const auto to = history->translatedTo();
+			if (!to) {
+				return;
+			}
 			for (const auto &block : history->blocks) {
 				for (const auto &view : block->messages) {
 					const auto item = view->data();
-					if (item->Has<HistoryMessageTranslation>()) {
+					const auto translation = item->translation();
+					if (translation
+						&& translation->used
+						&& (translation->to == to)) {
 						history->owner().requestItemTextRefresh(item);
 					}
 				}

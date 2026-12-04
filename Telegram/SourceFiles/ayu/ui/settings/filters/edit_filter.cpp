@@ -32,6 +32,7 @@
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <memory>
@@ -40,7 +41,7 @@ namespace Settings {
 
 namespace {
 
-constexpr auto kReDoSTimeLimitSteps = int32_t(500);
+constexpr auto kReDoSTimeLimitSteps = int32_t(200);
 constexpr auto kReDoSStackLimitBytes = int32_t(256 * 1024);
 constexpr auto kReDoSProbeSmallLen = int32_t(2048);
 constexpr auto kReDoSProbeLargeLen = int32_t(4096);
@@ -84,6 +85,35 @@ constexpr auto kReDoSMinBlowupUs = int64_t(5000);
 				&& !QChar(next).isLetterOrNumber()
 				&& !IsDefaultProbeChar(next)) {
 				return next;
+			}
+			continue;
+		}
+		if (ch == u'('
+			&& (i + 1 < len)
+			&& (pattern[i + 1].unicode() == u'?')) {
+			i += 2;
+			if (i < len && pattern[i].unicode() == u'<') {
+				++i;
+				if (i < len
+					&& (pattern[i].unicode() == u'='
+						|| pattern[i].unicode() == u'!')) {
+					continue;
+				}
+				while (i < len && pattern[i].unicode() != u'>') {
+					++i;
+				}
+				continue;
+			}
+			while (i < len) {
+				const auto g = pattern[i].unicode();
+				if (g == u':'
+					|| g == u'='
+					|| g == u'!'
+					|| g == u'>'
+					|| g == u')') {
+					break;
+				}
+				++i;
 			}
 			continue;
 		}
@@ -402,7 +432,7 @@ void RegexEditBuilder(
 
 		if (IsRegexPotentiallyReDoS(text, newFilter.caseInsensitive)) {
 			box->getDelegate()->show(Ui::MakeConfirmBox({
-				.text = tr::ayu_RegexReDoSWarning(tr::now),
+				.text = tr::ayu_RegexReDoSWarning(),
 				.confirmed = [=](Fn<void()> &&close) {
 					close();
 					commitSave(newFilter);
